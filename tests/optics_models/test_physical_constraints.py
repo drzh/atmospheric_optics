@@ -4,8 +4,10 @@ import math
 
 import pytest
 
+from features.extraction import compute_features
 from optics_models.circumzenithal_arc import predict_cza
-from optics_models.ice_crystals import predict_circumhorizontal_arc
+from optics_models.halo import predict_parhelia
+from optics_models.ice_crystals import predict_circumhorizontal_arc, predict_upper_tangent_arc
 from optics_models.lunar import predict_lunar_corona
 from optics_models.rainbow import predict_rainbow
 from optics_models.scattering import predict_fogbow
@@ -37,6 +39,7 @@ def test_rain_support_is_monotonic_and_cloud_attenuation_matters() -> None:
     "model,elevation",
     [(predict_cza, -1.0), (predict_cza, 32.0), (predict_cza, 32.1),
      (predict_circumhorizontal_arc, 57.9), (predict_circumhorizontal_arc, 58.0),
+     (predict_parhelia, 61.0), (predict_parhelia, 65.0),
      (predict_rainbow, -1.0), (predict_rainbow, 42.0),
      (predict_fogbow, -1.0), (predict_fogbow, 42.0)],
 )
@@ -66,3 +69,21 @@ def test_reported_fog_can_support_a_bow_when_visibility_is_missing() -> None:
 def test_clear_or_unknown_cloud_cannot_support_a_lunar_corona(optical_depth) -> None:
     assert predict_lunar_corona({**FAVORABLE, "cloud_optical_thickness": optical_depth}) == 0.0
     assert predict_lunar_corona({**FAVORABLE, "cloud_optical_thickness": 0.025}) > 0.5
+
+
+def test_upper_tangent_arc_visibility_uses_the_moon_and_its_cloud_gaps():
+    lunar = compute_features(
+        {
+            "cloud_cover_high": .8, "cloud_cover_low": .1, "cloud_cover_mid": .1,
+            "cloud_optical_depth": .4, "ice_phase": 1.0,
+        },
+        {"elevation": 12.0, "azimuth": 180.0, "illuminance": .9, "phase": .9},
+        illumination="lunar",
+        solar={"elevation": -22.0, "azimuth": 90.0},
+    )
+    outcome = predict_upper_tangent_arc(lunar, return_components=True)
+    assert outcome.physical > 0
+    assert outcome.visibility == pytest.approx(
+        lunar["source_visible"] * lunar["source_gap"] * lunar["brightness_factor"],
+    )
+    assert outcome.visibility > lunar["sun_visible"]

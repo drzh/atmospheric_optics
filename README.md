@@ -505,11 +505,11 @@ Rule summary: halos favor thin icy cirrus, visible sun, and a nearly flat daytim
 ```text
 P = ice_presence * thin_cirrus * plate_alignment
 V = source_visible * source_gap * brightness_factor
-G = gaussian(solar_elevation; 20.0, 15.0)
+G = gaussian(source_elevation; 20.0, 15.0) if 0 <= source_elevation < 61 else 0
 Probability = combine_log(P, V, G)
 ```
 
-Rule summary: unlike v1, parhelia is no longer identical to halo and adds a plate-alignment factor and a hard 61-degree upper limit.
+Parhelia uses plate alignment and source elevation. The geometry term is zero at and above 61 degrees.
 
 `cza`
 
@@ -538,13 +538,13 @@ Rule summary: the same thin icy cirrus support is required, and geometry is zero
 
 ```text
 P = ice_presence * thin_cirrus * column_alignment
-V = sun_visible * exp(-cloud_optical_thickness)
-G = gaussian(solar_elevation; 12.0, 7.0)
-  * (1 - sigmoid(solar_elevation; 0.35, 32.0))
+V = source_visible * source_gap * brightness_factor
+G = gaussian(source_elevation; 12.0, 7.0)
+  * (1 - sigmoid(source_elevation; 0.35, 32.0))
 Probability = combine_log(P, V, G)
 ```
 
-Rule summary: upper tangent arcs favor low sun and thin icy cirrus, with explicit suppression once the sun climbs too high.
+Upper tangent arcs favor low source elevation and thin icy cirrus. The geometry score declines smoothly as the source rises.
 
 `sun_pillar`
 
