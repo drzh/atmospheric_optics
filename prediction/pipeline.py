@@ -12,6 +12,7 @@ from threading import Lock
 from typing import Callable, Iterable
 
 from clouds.classification import build_cloud_classification_payload
+from prediction.calibration import skill_for_request
 from prediction.cloud_paths import project_cloud_evidence
 from prediction.decision_evidence import aggregate_evidence, point_evidence
 from prediction.threshold_history import ThresholdCohort, load_snapshots, make_sample
@@ -261,6 +262,7 @@ def predict_all(
     cohorts = {}
     references = {}
     history_fallback = None
+    skills = {}
     if policy is not None:
         profile = _threshold_score_profile or fingerprint({
             "lightweight": lightweight, "spacing_km": resolved_spatial_resolution_km,
@@ -280,6 +282,7 @@ def predict_all(
             references, history_fallback = load_snapshots(
                 history_path, list(cohorts.values()), policy, issued, persist=caches.journal,
             )
+            skills = skill_for_request(history_path, list(cohorts.values()), policy, issued, method)
     payloads: list[dict[str, object]] = []
     for resolved_illumination in resolved_illuminations:
         illumination_phenomena = _phenomena_for_illumination(resolved_illumination)
@@ -308,7 +311,7 @@ def predict_all(
                 illumination=resolved_illumination,
                 predictors=predictors,
                 caches=caches,
-                threshold_context=(policy, method, cohorts, references, history_fallback, issued) if policy else None,
+                threshold_context=(policy, method, cohorts, references, history_fallback, skills, issued) if policy else None,
             )
         )
 
@@ -498,7 +501,7 @@ def _predict_for_illumination(
             for index, time_slot in enumerate(time_slot_evaluations)
         ]
         if threshold_context is not None:
-            policy, method, cohorts, references, fallback, issued = threshold_context
+            policy, method, cohorts, references, fallback, skills, issued = threshold_context
             scheduled = os.getenv("ATMOSPHERIC_OPTICS_THRESHOLD_COLLECTION") == "scheduled"
             contemporaneous = abs((prediction_time - issued).total_seconds()) < policy.history.sample_interval_minutes * 60
             for index, (slot, timeline) in enumerate(zip(time_slot_evaluations, timeline_payload)):
@@ -509,13 +512,18 @@ def _predict_for_illumination(
                 evaluation = slot.phenomena[phenomenon]
                 components = {**evaluation.confidence_components, "temporal": temporal_component}
                 gates = replace(evaluation.gates, input_quality=_compose_confidence(components))
-                decision = evaluate_threshold(smoothed_timeline[index], gates, options, method, reference, fallback)
+                skill = skills.get(cohort.key)
+                decision = evaluate_threshold(
+                    smoothed_timeline[index], gates, options, method, reference, fallback, skill=skill,
+                )
                 decision["valid_at"] = slot.target_time.isoformat().replace("+00:00", "Z")
                 timeline.update(decision=decision, input_quality=_round_output_float(gates.input_quality))
                 if index == 0:
                     current_payload["decision"] = decision
                 if index == peak_index:
-                    peak_decision = evaluate_threshold(peak_probability_value, gates, options, method, reference, fallback)
+                    peak_decision = evaluate_threshold(
+                        peak_probability_value, gates, options, method, reference, fallback, skill=skill,
+                    )
                     peak_decision["valid_at"] = decision["valid_at"]
                     peak_payload.update(decision=peak_decision, input_quality=timeline["input_quality"])
                 if caches.journal and contemporaneous and method != "disabled":

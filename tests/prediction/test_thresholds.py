@@ -55,7 +55,7 @@ def test_decisions_preserve_precision_and_separate_quality_from_score():
     assert not evaluate(1e-10)["gates_allow_notification"]
     assert evaluate(math.nan)["reason_codes"] == ["invalid_score"]
     assert evaluate(.91, mode="disabled")["reason_codes"] == ["policy_disabled"]
-    assert evaluate(.91, mode="hybrid")["fallback_reason"] == "insufficient_history"
+    assert evaluate(.91, mode="hybrid")["fallback_reason"] == "insufficient_calibration"
     assert not evaluate(.91, mode="adaptive")["notification_eligible"]
     assert evaluate(.91, mode="adaptive")["effective_method"] == "fixed"
     strict = replace(options, min_visibility=.95)
@@ -67,12 +67,16 @@ def test_snapshot_floors_and_diagnostic_adaptive():
     low_tail = ThresholdSnapshot("id", "as-of", "cohort", 90, watch_value=.10, alert_value=.15)
     gates = GateEvidence(True, True, True, .8)
     options = policy.phenomena["halo"]
-    decision = evaluate_threshold(.30, gates, options, "hybrid", low_tail)
+    decision = evaluate_threshold(.30, gates, options, "hybrid", low_tail, skill={"status": "passed", "threshold": .30})
     assert (decision["watch_threshold"], decision["alert_threshold"], decision["level"]) == (.25, .30, "alert")
     assert decision["reference"]["alert_quantile"] == .97
-    diagnostic = evaluate_threshold(.16, gates, options, "adaptive", low_tail)
+    diagnostic = evaluate_threshold(.16, gates, options, "adaptive", low_tail, skill={"status": "passed", "threshold": .15})
     assert diagnostic["level"] == "alert"
     assert not diagnostic["notification_eligible"]
+    failed = evaluate_threshold(.6, gates, options, "hybrid", low_tail, skill={"status": "no_positive_holdout_skill"})
+    assert failed["effective_method"] == "fixed"
+    assert failed["alert_threshold"] == .45
+    assert failed["fallback_reason"] == "no_positive_holdout_skill"
 
 
 def test_spatial_gates_use_the_scoring_contributor_and_real_antisource_rain():

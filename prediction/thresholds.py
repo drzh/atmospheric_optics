@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import os
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 
@@ -152,7 +153,7 @@ def load_policy(path: str | Path | None = None) -> ThresholdPolicy:
         raise ValueError("Threshold policy model revision does not match the predictor.")
     if not isinstance(raw.get("policy_version"), str) or not raw["policy_version"].strip():
         raise ValueError("Threshold policy requires a version.")
-    mode = normalize_threshold_mode(raw.get("mode", "hybrid"))
+    mode = normalize_threshold_mode(raw.get("mode", "fixed"))
     if raw.keys() - {"schema_version", "policy_version", "model_revision", "mode", "history", "calibration", "defaults", "phenomena", "overrides"}:
         raise ValueError("Unknown threshold policy setting.")
     history = raw.get("history", {})
@@ -231,19 +232,26 @@ def evaluate_threshold(
     requested_method: str,
     snapshot: ThresholdSnapshot | None = None,
     fallback_reason: str | None = None,
+    *,
+    skill: Mapping | None = None,
 ) -> dict[str, object]:
     """Evaluate one full-precision, temporally resolved suitability score."""
     method = requested_method
     watch, alert = options.fixed_watch, options.fixed_alert
     if requested_method in {"hybrid", "adaptive"}:
-        if snapshot is None or snapshot.fallback_reason is not None:
+        if skill is None or skill.get("status") != "passed":
             method = "fixed"
-            fallback_reason = snapshot.fallback_reason if snapshot else fallback_reason or "insufficient_history"
-        elif requested_method == "hybrid":
-            watch = max(options.watch_floor, snapshot.watch_value)
-            alert = max(options.alert_floor, snapshot.alert_value, watch)
+            fallback_reason = (
+                skill["status"] if skill is not None else fallback_reason
+                or (snapshot.fallback_reason if snapshot and snapshot.fallback_reason else "insufficient_calibration")
+            )
         else:
-            watch, alert = snapshot.watch_value, snapshot.alert_value
+            alert = skill["threshold"]
+            if snapshot is not None and snapshot.fallback_reason is None and snapshot.watch_value is not None:
+                watch = snapshot.watch_value
+            if requested_method == "hybrid":
+                watch = max(watch, options.watch_floor)
+            watch = min(watch, alert)
 
     reasons = []
     level = "none"
@@ -312,6 +320,8 @@ def evaluate_threshold(
         "gates": asdict(gates),
         "reason_codes": reasons,
     }
+    if requested_method in {"hybrid", "adaptive"} and skill is not None:
+        decision["skill"] = dict(skill)
     if snapshot is not None:
         decision["reference"] = asdict(snapshot)
         decision["reference"].update(watch_quantile=options.watch_quantile, alert_quantile=options.alert_quantile)

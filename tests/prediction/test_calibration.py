@@ -96,3 +96,51 @@ def test_calibration_report_covers_phenomena_with_no_index(tmp_path):
     summary = calibration.calibration_report(path, load_policy(), END)
     assert {item["phenomenon"] for item in summary} == set(SUPPORTED_PHENOMENA)
     assert {item["status"] for item in summary} == {"insufficient_indexed_data"}
+
+
+def test_cutoff_is_fitted_only_on_training_and_requires_positive_skill():
+    policy = _policy()
+    cohort = _cohort(policy)
+    cases = _series(cohort)
+    approved = calibration.skill_checked_cutoff(cases, cohort, policy, "hybrid", held_out_from=SPLIT)
+    assert approved["status"] == "passed"
+    assert approved["threshold"] == .9
+    holdout = approved["candidate_holdout"]
+    assert (holdout["tp"], holdout["fp"], holdout["fn"], holdout["observed_days"]) == (3, 0, 0, 5)
+    assert (holdout["alerts_per_day"], holdout["precision"], holdout["recall"]) == (.6, 1, 1)
+
+    reversed_holdout = [
+        replace(case, score=1 - case.score) if case.valid >= SPLIT else case for case in cases
+    ]
+    denied = calibration.skill_checked_cutoff(reversed_holdout, cohort, policy, "hybrid", held_out_from=SPLIT)
+    assert denied["status"] == "no_positive_holdout_skill"
+    assert denied["brier_skill"] < 0
+    assert denied["candidate_threshold"] == approved["threshold"]
+    assert "threshold" not in denied
+    insufficient = calibration.skill_checked_cutoff(cases[:5], cohort, policy, "hybrid", held_out_from=SPLIT)
+    assert insufficient["status"] == "insufficient_class_counts"
+    assert "threshold" not in insufficient
+
+
+def test_learned_export_contains_only_validated_cutoffs(tmp_path):
+    path = tmp_path / "calibration.sqlite"
+    policy = _policy()
+    cohort = _cohort(policy)
+    with _connect(path) as db:
+        _ensure_schema(db)
+        for case in _series(cohort):
+            store_samples(db, case.run_id, [
+                make_sample(cohort, case.issue, case.valid, case.score,
+                            {"score": case.score, "gates": asdict(case.gates)}, [], scheduled=True)
+            ])
+            db.execute("INSERT INTO outcomes VALUES (?, ?, ?, ?, ?)", (
+                case.run_id, "halo", "seen" if case.outcome else "looked_not_seen",
+                "camera", utc_text(case.valid + timedelta(minutes=15)),
+            ))
+    [approved] = calibration.export_learned_cutoffs(path, policy, END, "hybrid", held_out_from=SPLIT)
+    assert approved["threshold"] == .9
+    assert approved["brier_skill"] == 1.0
+    assert approved["cohort"]["lead_hours"] == 0
+    with _connect(path) as db:
+        db.execute("UPDATE outcomes SET look_reason='alert'")
+    assert calibration.export_learned_cutoffs(path, policy, END, "hybrid", held_out_from=SPLIT) == []

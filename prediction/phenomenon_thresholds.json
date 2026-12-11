@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
-  "policy_version": "thresholds-2026-12-v1",
+  "policy_version": "thresholds-2026-12-v2",
   "model_revision": "physics-2026-12-10-r2",
-  "mode": "hybrid",
+  "mode": "fixed",
   "defaults": {
     "min_alert_input_quality": 0.6
   },

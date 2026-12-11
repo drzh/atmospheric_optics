@@ -73,7 +73,8 @@ def test_journal_replays_fractional_slots_and_evaluates_a_temporal_holdout(monke
     assert held_out["climatology_brier"] == pytest.approx(0.25)
     assert held_out["thin_cloud_baseline"]["brier"] == 0.0
     assert held_out["calibrated_metrics"]["brier"] == 0.0
-    [cutoff] = verification.alert_thresholds(database)
+    assert verification.alert_thresholds(database) == []
+    [cutoff] = verification.descriptive_peak_quantiles(database)
     assert cutoff["samples"] == 3
     assert cutoff["model_revision"] == result["model_revision"]
 

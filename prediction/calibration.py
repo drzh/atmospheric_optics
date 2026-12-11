@@ -211,3 +211,123 @@ def calibration_report(path, policy, as_of, *, held_out_from=None):
         **CalibrationAssessment("insufficient_indexed_data").summary(),
     } for phenomenon in SUPPORTED_PHENOMENA if phenomenon not in represented)
     return report
+
+
+def _gate_qualified(case, options):
+    from prediction.thresholds import evaluate_threshold
+
+    return evaluate_threshold(case.score, case.gates, options, "fixed")["gates_allow_notification"]
+
+
+def _training_cutoff(cases, options, floor):
+    positives = sum(case.outcome for case in cases)
+    by_score = {}
+    for case in cases:
+        if case.score >= floor and _gate_qualified(case, options):
+            outcomes = by_score.setdefault(case.score, [0, 0])
+            outcomes[case.outcome] += 1
+    best_cutoff = None
+    best_f1 = 0.0
+    tp = fp = 0
+    for score in sorted(by_score, reverse=True):
+        negative, positive = by_score[score]
+        tp += positive
+        fp += negative
+        f1 = 2 * tp / (tp + fp + positives)
+        if f1 > best_f1:
+            best_cutoff, best_f1 = score, f1
+    return best_cutoff, best_f1
+
+
+def _operating_metrics(cases, options, cutoff):
+    tp = fp = positives = 0
+    observed_days = set()
+    for case in cases:
+        positives += case.outcome
+        observed_days.add(case.valid.date())
+        if case.score >= cutoff and _gate_qualified(case, options):
+            tp += case.outcome
+            fp += 1 - case.outcome
+    return {
+        "tp": tp, "fp": fp, "fn": positives - tp, "tn": len(cases) - positives - fp,
+        "looks": len(cases), "seen": positives, "alerts": tp + fp,
+        "precision": tp / (tp + fp) if tp + fp else None,
+        "recall": tp / positives if positives else None,
+        "observed_days": len(observed_days),
+        "alerts_per_day": (tp + fp) / len(observed_days) if observed_days else None,
+    }
+
+
+def skill_checked_cutoff(cases, cohort, policy, method, *, held_out_from=None):
+    """Train a gated F1 cutoff and authorize it only with positive Brier skill."""
+    fit = assess_calibration(cases, cohort, policy, held_out_from=held_out_from)
+    validation = fit.summary()
+    validation.pop("calibration")
+    if fit.status != "evaluated":
+        return validation
+    options = policy.resolve(cohort.phenomenon, cohort.site_id, cohort.weather_mode, cohort.lead_hours)
+    floor = options.alert_floor if method == "hybrid" else 0.0
+    cutoff, f1 = _training_cutoff(fit.training, options, floor)
+    validation.update(
+        training_rule="f1", training_f1=f1,
+        fixed_holdout=_operating_metrics(fit.holdout, options, options.fixed_alert),
+    )
+    if cutoff is not None:
+        validation["candidate_threshold"] = cutoff
+        validation["candidate_holdout"] = _operating_metrics(fit.holdout, options, cutoff)
+    if fit.brier_skill is None or fit.brier_skill <= 0:
+        validation["status"] = "no_positive_holdout_skill"
+    elif cutoff is None:
+        validation["status"] = "no_training_alert_candidates"
+    else:
+        validation.update(status="passed", threshold=cutoff)
+    return validation
+
+
+def skill_for_request(path, cohorts, policy, issued, method):
+    """Only learn from labels that were available before this refresh window."""
+    from collections import Counter
+    import logging
+    import sqlite3
+    from prediction.threshold_history import _time_bin
+
+    if not path:
+        return {}
+    as_of = _time_bin(issued, policy.history.refresh_hours * 60)
+    try:
+        with closing(_open_readonly(path)) as connection:
+            cases = calibration_cases(connection, policy, as_of)
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        logging.getLogger(__name__).info("Calibration unavailable: %s", exc)
+        return {cohort.key: {"status": "calibration_unavailable"} for cohort in cohorts}
+    evidence = {
+        cohort.key: skill_checked_cutoff(cases, cohort, policy, method) for cohort in cohorts
+    }
+    logging.getLogger(__name__).info("Optics threshold skill checks: %s", dict(Counter(
+        item["status"] for item in evidence.values()
+    )))
+    return evidence
+
+
+def export_learned_cutoffs(path, policy, as_of, method, *, held_out_from=None):
+    """Export only checked cutoffs, with their exact cohort and holdout evidence."""
+    if method not in {"hybrid", "adaptive"}:
+        raise ValueError("Learned cutoffs require hybrid or adaptive mode.")
+    if held_out_from is not None and held_out_from >= as_of:
+        raise ValueError("Holdout start must be earlier than the as-of time.")
+    with closing(_open_readonly(path)) as connection:
+        cases = calibration_cases(connection, policy, as_of)
+        targets = calibration_targets(connection, policy, as_of)
+    cutoffs = []
+    for cohort in targets:
+        evidence = skill_checked_cutoff(cases, cohort, policy, method, held_out_from=held_out_from)
+        if evidence["status"] == "passed":
+            cutoffs.append({
+                "cohort": {
+                    "phenomenon": cohort.phenomenon, "mode": cohort.weather_mode, "site": cohort.site_id,
+                    "location": cohort.location, "lead_hours": cohort.lead_hours, "score_profile": cohort.score_profile,
+                    "model_revision": cohort.model_revision,
+                },
+                **evidence,
+            })
+    return cutoffs

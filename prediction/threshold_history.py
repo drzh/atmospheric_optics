@@ -290,7 +290,10 @@ def prune_samples(path, policy: ThresholdPolicy, now: datetime) -> dict:
 
 def threshold_report(path, policy: ThresholdPolicy, as_of: datetime, method: str, *, replay: bool = False, start_at=None) -> list[dict]:
     """Describe candidate workload without estimating forecast skill."""
+    from prediction.calibration import calibration_cases, skill_checked_cutoff
+
     result = []
+    cases_by_as_of = {}
     with closing(_open_readonly(path)) as connection:
         table_exists = connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='threshold_samples'").fetchone()
         if not table_exists:
@@ -316,20 +319,30 @@ def threshold_report(path, policy: ThresholdPolicy, as_of: datetime, method: str
                 watch_candidates = alert_candidates = qualified = episodes = 0
                 last_episode = None
                 cutoff_changes = []
+                checks = {}
                 for row in rows:
                     issued = datetime.fromisoformat(row["issued_at"])
                     score = row["final_score"]
                     gate = GateEvidence(**row["gates"])
                     reference = None
+                    skill = None
                     if style in {"hybrid", "adaptive"}:
+                        anchor = _snapshot_time(cohort, policy, issued if replay else as_of)
+                        if anchor not in checks:
+                            if anchor not in cases_by_as_of:
+                                cases_by_as_of[anchor] = calibration_cases(connection, policy, anchor)
+                            checks[anchor] = skill_checked_cutoff(cases_by_as_of[anchor], cohort, policy, style)
+                        skill = checks[anchor]
                         if replay:
-                            anchor = _snapshot_time(cohort, policy, issued)
                             if anchor not in references:
                                 references[anchor] = _build_snapshot(connection, cohort, policy, anchor)
                             reference = references[anchor]
                         else:
                             reference = snapshot
-                    decision = evaluate_threshold(score if score is not None else math.nan, gate, options, "fixed" if style == "legacy_0.8" else style, reference)
+                    decision = evaluate_threshold(
+                        score if score is not None else math.nan, gate, options,
+                        "fixed" if style == "legacy_0.8" else style, reference, skill=skill,
+                    )
                     watch = alert = 0.8
                     if style != "legacy_0.8":
                         watch, alert = decision["watch_threshold"], decision["alert_threshold"]

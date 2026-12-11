@@ -443,8 +443,8 @@ def report(path, percentile=0.95, threshold=None, held_out_from=None):
     return output
 
 
-def alert_thresholds(path, percentile=0.95):
-    """Export descriptive peak-score cutoffs for eligible alert windows."""
+def descriptive_peak_quantiles(path, percentile=0.95):
+    """Describe peak-score frequency without producing operational thresholds."""
     if not 0 <= percentile <= 1:
         raise ValueError("Percentile must be in [0, 1].")
     thresholds = []
@@ -455,9 +455,19 @@ def alert_thresholds(path, percentile=0.95):
         if cutoff is not None and cutoff > 0:
             thresholds.append({
                 "model_revision": revision, "lat": lat, "lon": lon, "mode": mode,
-                "phenomenon": phenomenon, "threshold": cutoff, "samples": len(scores),
+                "phenomenon": phenomenon, "peak_score_quantile": cutoff, "samples": len(scores),
             })
     return thresholds
+
+
+def alert_thresholds(path, *, method="hybrid", as_of=None, held_out_from=None):
+    """Return only cutoffs with positive held-out skill from sufficient labels."""
+    from prediction.calibration import export_learned_cutoffs
+    from prediction.thresholds import load_policy
+
+    return export_learned_cutoffs(
+        path, load_policy(), as_of or datetime.now(timezone.utc), method, held_out_from=held_out_from,
+    )
 
 
 def main():
@@ -495,7 +505,11 @@ def main():
     calibration.add_argument("--as-of", type=parse_at_time)
     calibration.add_argument("--held-out-from", type=parse_at_time)
     alerts = sub.add_parser("alert-thresholds")
-    alerts.add_argument("--percentile", type=float, default=0.95)
+    alerts.add_argument("--method", choices=("hybrid", "adaptive"), default="hybrid")
+    alerts.add_argument("--held-out-from", type=parse_at_time)
+    alerts.add_argument("--as-of", type=parse_at_time)
+    alerts.add_argument("--descriptive", action="store_true", help="Show peak-score frequencies without issuing cutoffs.")
+    alerts.add_argument("--percentile", type=float, help="Peak quantile for --descriptive only (default .95).")
     thresholds = sub.add_parser("thresholds", help="Inspect indexed coverage, cutoff candidates and workload.")
     thresholds.add_argument("--window-days", type=int)
     thresholds.add_argument("--as-of", type=parse_at_time)
@@ -515,9 +529,10 @@ def main():
             if args.run_id is not None:
                 result = replay(args.database, args.run_id, args.policy)
             else:
+                policy = load_policy()
                 result = threshold_report(
-                    args.database, load_policy(), args.as_of or datetime.now(timezone.utc),
-                    args.policy or "hybrid", replay=True, start_at=args.start_at,
+                    args.database, policy, args.as_of or datetime.now(timezone.utc),
+                    args.policy or policy.mode, replay=True, start_at=args.start_at,
                 )
         elif args.command == "thresholds":
             from dataclasses import replace
@@ -538,7 +553,19 @@ def main():
                 held_out_from=args.held_out_from,
             )
         elif args.command == "alert-thresholds":
-            result = alert_thresholds(args.database, args.percentile)
+            if args.descriptive:
+                result = {"report": "descriptive_peak_quantiles", "cohorts": descriptive_peak_quantiles(
+                    args.database, args.percentile if args.percentile is not None else .95,
+                )}
+            else:
+                if args.percentile is not None:
+                    raise ValueError("--percentile requires --descriptive.")
+                cutoffs = alert_thresholds(
+                    args.database, method=args.method, as_of=args.as_of, held_out_from=args.held_out_from,
+                )
+                if not cutoffs:
+                    raise ValueError("No cohort passed chronological holdout skill. Use calibration to see sample counts and skill.")
+                result = {"report": "skill_checked_cutoffs", "method": args.method, "cutoffs": cutoffs}
         else:
             result = report(args.database, args.percentile, args.threshold, args.held_out_from)
     except (OSError, sqlite3.Error, ValueError) as exc:
