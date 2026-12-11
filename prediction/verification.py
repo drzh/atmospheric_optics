@@ -20,6 +20,7 @@ from pathlib import Path
 from statistics import mean
 
 from interfaces.parameters import parse_at_time
+from prediction.journal_db import journal_transaction
 
 LOGGER = logging.getLogger(__name__)
 MODEL_REVISION = "physics-2026-12-10-r2"
@@ -54,21 +55,17 @@ def _decode_payload(payload: str | bytes) -> dict:
 
 @contextmanager
 def _connect(path):
-    connection = sqlite3.connect(path, timeout=10)
-    try:
-        with connection:
-            connection.execute("CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, payload TEXT NOT NULL)")
-            connection.execute(
-                "CREATE TABLE IF NOT EXISTS outcomes "
-                "(run_id TEXT, phenomenon TEXT, outcome TEXT, PRIMARY KEY(run_id, phenomenon))"
-            )
-            connection.execute(
-                "CREATE TABLE IF NOT EXISTS outcome_sources "
-                "(run_id TEXT, phenomenon TEXT, source TEXT, PRIMARY KEY(run_id, phenomenon))"
-            )
-            yield connection
-    finally:
-        connection.close()
+    with journal_transaction(path) as connection:
+        connection.execute("CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, payload TEXT NOT NULL)")
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS outcomes "
+            "(run_id TEXT, phenomenon TEXT, outcome TEXT, PRIMARY KEY(run_id, phenomenon))"
+        )
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS outcome_sources "
+            "(run_id TEXT, phenomenon TEXT, source TEXT, PRIMARY KEY(run_id, phenomenon))"
+        )
+        yield connection
 
 
 def record_run(result, points, slots, snapshots, location, spatial_resolution_km, threshold_samples=()):

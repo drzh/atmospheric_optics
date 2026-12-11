@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from http import HTTPStatus
 from pathlib import Path
@@ -55,6 +56,7 @@ def build_prediction_response(
 
     predictor_kwargs: dict[str, object] = {
         "mode": mode,
+        "journal": os.getenv("ATMOSPHERIC_OPTICS_API_JOURNAL") == "1",
         "illumination": normalize_illumination(illumination),
         "at_time": parse_at_time(at_time),
         "time_window_hours": parse_time_window_hours(time_window_hours),

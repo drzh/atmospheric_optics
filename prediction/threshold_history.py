@@ -12,6 +12,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from prediction.journal_db import journal_transaction
 from prediction.thresholds import GateEvidence, ThresholdPolicy, ThresholdSnapshot, evaluate_threshold, fingerprint
 
 LOGGER = logging.getLogger(__name__)
@@ -206,8 +207,8 @@ def load_snapshots(
     if not Path(path).is_file():
         return {}, "insufficient_history"
     try:
-        database = sqlite3.connect(path, timeout=1) if persist else _open_readonly(path)
-        with closing(database) as connection, connection:
+        transaction = journal_transaction(path) if persist else closing(_open_readonly(path))
+        with transaction as connection:
             if persist:
                 _ensure_schema(connection)
             elif not connection.execute("SELECT 1 FROM sqlite_master WHERE name='threshold_samples'").fetchone():

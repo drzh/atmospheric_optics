@@ -92,7 +92,10 @@ def test_build_prediction_response_delegates_to_predictor(monkeypatch) -> None:
         at_time: datetime | None = None,
         time_window_hours: tuple[int, ...] | None = None,
         phenomena: tuple[str, ...] | None = None,
+        *,
+        journal: bool = True,
     ) -> dict[str, object]:
+        assert journal is False
         captured["lat"] = lat
         captured["lon"] = lon
         captured["mode"] = mode
@@ -176,3 +179,33 @@ def test_api_forwards_policy_mode_and_site(monkeypatch):
     }
     assert calls[0]["threshold_mode"] == "fixed"
     assert calls[0]["threshold_site"] == "field-a"
+
+
+def test_api_journal_is_read_only_by_default(tmp_path, monkeypatch):
+    import sqlite3
+    from api import server
+    from prediction import pipeline, verification
+    from weather_sources.snapshots import WeatherSnapshot
+
+    db = tmp_path / "api-journal.sqlite"
+    monkeypatch.setenv("ATMOSPHERIC_OPTICS_JOURNAL", str(db))
+    monkeypatch.delenv("ATMOSPHERIC_OPTICS_API_JOURNAL", raising=False)
+    monkeypatch.setattr(pipeline, "get_weather_snapshot", lambda *args, **kwargs: WeatherSnapshot({}, ()))
+    with verification._connect(db) as connection:
+        connection.execute("CREATE TABLE sentinel (value INTEGER)")
+
+    params = {"phenomena": "halo", "illumination": "solar", "lightweight": True,
+              "time_window_hours": "0", "threshold_mode": "hybrid"}
+    result = server.build_prediction_response(30, -97, **params)
+    assert "run_id" not in result
+    with sqlite3.connect(db) as connection:
+        assert connection.execute("SELECT count(*) FROM runs").fetchone() == (0,)
+        assert connection.execute(
+            "SELECT count(*) FROM sqlite_master WHERE name='threshold_snapshots'",
+        ).fetchone() == (0,)
+        assert connection.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+
+    monkeypatch.setenv("ATMOSPHERIC_OPTICS_API_JOURNAL", "1")
+    result = server.build_prediction_response(30, -97, **params)
+    with sqlite3.connect(db) as connection:
+        assert connection.execute("SELECT id FROM runs").fetchall() == [(result["run_id"],)]

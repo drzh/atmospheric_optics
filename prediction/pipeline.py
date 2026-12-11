@@ -232,6 +232,7 @@ def predict_all(
     *,
     threshold_mode: str | None = None,
     threshold_site: str | None = None,
+    journal: bool = True,
     _snapshot_provider: Callable[..., WeatherSnapshot] | None = None,
     _threshold_journal: str | Path | None = None,
     _threshold_issued_at: datetime | None = None,
@@ -252,7 +253,7 @@ def predict_all(
     selected_phenomena = _normalize_selected_phenomena(phenomena, active_phenomena)
     predictors = _prediction_functions()
     caches = PredictorCaches(
-        snapshot_provider=_snapshot_provider, journal=_snapshot_provider is None and journal_enabled(),
+        snapshot_provider=_snapshot_provider, journal=journal and _snapshot_provider is None and journal_enabled(),
         decision_evidence=policy is not None,
     )
     history_path = _threshold_journal if _snapshot_provider else os.getenv("ATMOSPHERIC_OPTICS_JOURNAL")
@@ -277,7 +278,7 @@ def predict_all(
         }
         if method in {"hybrid", "adaptive"}:
             references, history_fallback = load_snapshots(
-                history_path, list(cohorts.values()), policy, issued, persist=_snapshot_provider is None,
+                history_path, list(cohorts.values()), policy, issued, persist=caches.journal,
             )
     payloads: list[dict[str, object]] = []
     for resolved_illumination in resolved_illuminations:

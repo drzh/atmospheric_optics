@@ -55,6 +55,20 @@ Before writing an index migration, create a private SQLite backup using the SQLi
 
 The threshold report summarizes coverage, zeros, score quantiles, candidate rates, gate-qualified rates, and episodes. Chronological replay compares the historical 0.8 cutoff, fixed priors, and the selected policy using only earlier history at each replay step. These are workload estimates. Labeled holdout data are required for estimates of forecast skill.
 
+### API and retention
+
+The CLI journals when `ATMOSPHERIC_OPTICS_JOURNAL` points to a writable file. HTTP requests read existing threshold history without writing journal rows by default. Set `ATMOSPHERIC_OPTICS_API_JOURNAL=1` on the server to allow writes. Each process serializes writes over one SQLite connection using WAL mode and a busy timeout.
+
+The private journal contains exact latitude and longitude, site ID where provided, issue and valid times, weather inputs and source timestamps, scores, decisions and thresholds, and any observation labels. Keep the database and its WAL sidecars in a private directory.
+
+A daily entry can prune expired index rows and snapshots. This example assumes the deployment path, journal path, and Python executable are set locally.
+
+```cron
+17 03 * * * cd /path/to/repo && /usr/bin/python3 -m prediction.verification /private/optics.sqlite prune-thresholds
+```
+
+The retention command keeps archived runs and outcome labels so they remain available for evaluation and replay. The database can continue growing as runs accumulate.
+
 ## Alert service pilot
 
 Pass `--threshold-mode hybrid` or set the alert target's `threshold_mode` to `hybrid`. The scheduled launcher sets `ATMOSPHERIC_OPTICS_THRESHOLD_COLLECTION=scheduled` so the cadence index can distinguish scheduled samples. The alert service selects the best qualified slot, applies explicit cutoff overrides to that slot's score and gates, and logs why delivery was suppressed. The configured site continues with shadow delivery and an empty phenomenon opt-in list.
