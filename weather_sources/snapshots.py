@@ -1880,9 +1880,9 @@ def _extract_weather_payload(records: Iterable[GribRecord], lat: float, lon: flo
         ice_mixing_ratio=ice_mixing_ratio_250,
         cloud_water_mixing_ratio=cloud_water_mixing_ratio,
     )
-    weather["ice_300mb"] = _estimate_ice_presence_signal(ice_mixing_ratio_300)
-    weather["ice_250mb"] = _estimate_ice_presence_signal(ice_mixing_ratio_250)
-    weather["ice_200mb"] = _estimate_ice_presence_signal(ice_mixing_ratio_200)
+    weather["ice_300mb"] = estimate_ice_presence_signal(ice_mixing_ratio_300)
+    weather["ice_250mb"] = estimate_ice_presence_signal(ice_mixing_ratio_250)
+    weather["ice_200mb"] = estimate_ice_presence_signal(ice_mixing_ratio_200)
     weather["wind_shear_250"] = _estimate_wind_shear_proxy(
         _extract_neighborhood_values(records, lat, lon, "UGRD", {"250 mb"}),
         _extract_neighborhood_values(records, lat, lon, "VGRD", {"250 mb"}),
@@ -2019,10 +2019,14 @@ def _estimate_ice_cloud_fraction(
     return _clamp_unit_interval(ice_component / total)
 
 
-def _estimate_ice_presence_signal(ice_mixing_ratio: float) -> float:
+def estimate_ice_presence_signal(ice_mixing_ratio: float) -> float:
+    """Normalize the ice mixing ratio to the model’s ice-presence scale."""
     if not math.isfinite(ice_mixing_ratio) or ice_mixing_ratio < 0.0:
         return MISSING_VALUE
     return _clamp_unit_interval(1.0 - math.exp(-(ice_mixing_ratio / GFS_ICE_MIXING_RATIO_SCALE)))
+
+
+_estimate_ice_presence_signal = estimate_ice_presence_signal
 
 
 def _estimate_wind_shear_proxy(u_values: list[float], v_values: list[float]) -> float:

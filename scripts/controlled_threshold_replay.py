@@ -1,5 +1,6 @@
 """Run a reproducible workload replay on synthetic, unlabeled threshold samples."""
 
+import argparse
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 import json
@@ -8,12 +9,17 @@ import sqlite3
 import tempfile
 
 from prediction.threshold_history import (
-    ThresholdCohort, _ensure_schema, make_sample, store_samples, threshold_report,
+    ThresholdCohort,
+    _ensure_schema,
+    make_sample,
+    store_samples,
+    threshold_report,
 )
 from prediction.thresholds import GateEvidence, load_policy
 
 
-def main() -> None:
+def main(argv=None) -> None:
+    argparse.ArgumentParser(description=__doc__).parse_args(argv)
     policy = load_policy()
     end = datetime(2026, 12, 10, tzinfo=timezone.utc)
     first = end - timedelta(days=52)
@@ -24,7 +30,6 @@ def main() -> None:
         journal = Path(directory) / "workload.sqlite"
         with sqlite3.connect(journal) as connection:
             _ensure_schema(connection)
-            samples = []
             for hour in range(52 * 24):
                 issued = first + timedelta(hours=hour)
                 # Deliberate zeros and invalid inputs test reference coverage.
@@ -33,9 +38,7 @@ def main() -> None:
                 sample = make_sample(
                     cohort, issued, issued, score, {"score": score, "gates": asdict(gates)}, [], scheduled=True,
                 )
-                samples.append((str(hour), sample))
-            for run_id, sample in samples:
-                store_samples(connection, run_id, [sample])
+                store_samples(connection, str(hour), [sample])
         [report] = threshold_report(journal, policy, end, "hybrid", replay=True)
     summary = {
         "samples": report["samples"], "eligible": report["eligible"], "zero_scores": report["zero_scores"],

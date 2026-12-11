@@ -699,6 +699,8 @@ Run the full suite:
 pytest -q tests
 ```
 
+From the repository root, use `python3 -m scripts.controlled_model_comparison` for the synthetic physics comparison and `python3 -m scripts.controlled_threshold_replay` for the synthetic threshold workload. Both commands accept `--help`.
+
 ### Regional feeds and cloud geometry
 
 Set `ATMOSPHERIC_OPTICS_REGIONAL_WEATHER=1` to enable CONUS HRRR rain and cloud cover in forecast mode and MRMS rain in observed mode. Both feeds use `wgrib2`. GFS and METAR provide fallback inputs when the regional feeds have missing coverage or unavailable products.
