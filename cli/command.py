@@ -25,6 +25,7 @@ from interfaces.parameters import (
 )
 from prediction.pipeline import predict_all
 from prediction.thresholds import THRESHOLD_MODES
+from weather_sources.snapshots import WeatherDataUnavailable
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -245,7 +246,8 @@ def _build_multi_location_payload(
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
     locations = _location_requests(args)
     parsed_phenomena = parse_csv_values(args.phenomena)
     predictor_kwargs: dict[str, object] = {
@@ -269,21 +271,24 @@ def main(argv: list[str] | None = None) -> int:
         predictor_kwargs["threshold_mode"] = args.threshold_mode
 
     include_site = args.site is not None or len(locations) > 1
-    payloads = [
-        _enrich_prediction_location(
-            predict_all(
-                float(location["lat"]),
-                float(location["lon"]),
-                **predictor_kwargs,
-                **({"threshold_site": str(location["site"])} if location.get("site") and (
-                    args.threshold_mode is not None or os.getenv("ATMOSPHERIC_OPTICS_THRESHOLD_CONFIG")
-                ) else {}),
-            ),
-            location,
-            include_site=include_site,
-        )
-        for location in locations
-    ]
+    try:
+        payloads = [
+            _enrich_prediction_location(
+                predict_all(
+                    float(location["lat"]),
+                    float(location["lon"]),
+                    **predictor_kwargs,
+                    **({"threshold_site": str(location["site"])} if location.get("site") and (
+                        args.threshold_mode is not None or os.getenv("ATMOSPHERIC_OPTICS_THRESHOLD_CONFIG")
+                    ) else {}),
+                ),
+                location,
+                include_site=include_site,
+            )
+            for location in locations
+        ]
+    except WeatherDataUnavailable as exc:
+        parser.exit(1, f"{exc}\n")
     payload = (
         payloads[0]
         if len(payloads) == 1

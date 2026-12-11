@@ -75,43 +75,13 @@ Key modules:
 
 ## Requirements
 
-Python:
-
-- Python 3.10+
-
-Core runtime package:
+Use Python 3.10 or later. From the repository root, install the project and its weather, API, and test extras.
 
 ```bash
-python3 -m pip install requests
+python3 -m pip install -e ".[all]"
 ```
 
-Forecast mode requirement:
-
-- `wgrib2` is required to parse NOAA GFS GRIB2 data
-
-Observed mode extras for full GOES support:
-
-```bash
-python3 -m pip install numpy netCDF4 pyproj
-```
-
-API extras:
-
-```bash
-python3 -m pip install fastapi uvicorn
-```
-
-Test dependency:
-
-```bash
-python3 -m pip install pytest
-```
-
-Full example:
-
-```bash
-python3 -m pip install requests numpy netCDF4 pyproj fastapi uvicorn pytest
-```
+Forecast mode requires the system executable `wgrib2` to decode NOAA GRIB2 data. Install it on `PATH` or set `WGRIB2_BIN` to its executable path. Observed mode can continue with satellite and station data when the decoder is unavailable.
 
 ## Quick Start
 

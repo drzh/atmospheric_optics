@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "atmospheric-optics"
+version = "0.1.0"
+description = "Weather-driven atmospheric optics suitability forecasts"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["requests"]
+
+[project.optional-dependencies]
+observed = ["numpy", "netCDF4", "pyproj"]
+api = ["fastapi", "uvicorn"]
+test = ["pytest", "httpx"]
+all = ["numpy", "netCDF4", "pyproj", "fastapi", "uvicorn", "pytest", "httpx"]
+
+[tool.setuptools.packages.find]
+include = ["api", "astronomy", "cli", "clouds", "features", "interfaces", "optics_models", "prediction", "scripts", "weather_sources"]
+namespaces = false
+
+[tool.setuptools.package-data]
+prediction = ["phenomenon_thresholds.json"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

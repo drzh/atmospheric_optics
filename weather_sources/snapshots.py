@@ -221,6 +221,7 @@ def get_weather_snapshot(
     normalized_mode = _normalize_mode(mode)
 
     if normalized_mode == "forecast":
+        _resolve_wgrib2()
         snapshot = _get_forecast_snapshot(
             lat,
             lon,
@@ -969,7 +970,9 @@ def _resolve_wgrib2() -> str:
         if path.is_file() and os.access(path, os.X_OK):
             return str(path)
 
-    raise WeatherDataUnavailable("wgrib2 is required to parse NOAA GFS GRIB2 responses.")
+    raise WeatherDataUnavailable(
+        "Forecast mode requires wgrib2. Install it on PATH or set WGRIB2_BIN to the executable."
+    )
 
 
 def _read_csv_records(csv_path: Path) -> list[GribRecord]:

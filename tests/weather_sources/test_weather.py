@@ -719,3 +719,16 @@ def test_get_weather_rejects_invalid_mode() -> None:
 def test_get_weather_rejects_invalid_coordinates(lat: float, lon: float) -> None:
     with pytest.raises(ValueError):
         weather.get_weather(lat, lon)
+
+
+def test_forecast_requires_decoder_before_network(monkeypatch):
+    monkeypatch.delenv("WGRIB2_BIN", raising=False)
+    monkeypatch.setattr(weather, "WGRIB2_FALLBACKS", ())
+    monkeypatch.setattr(weather.shutil, "which", lambda name: None)
+
+    def unexpected_network(*args, **kwargs):
+        pytest.fail("Forecast fetched data before checking the decoder.")
+
+    monkeypatch.setattr(weather, "_get_forecast_snapshot", unexpected_network)
+    with pytest.raises(weather.WeatherDataUnavailable, match="Install it on PATH or set WGRIB2_BIN"):
+        weather.get_weather_snapshot(32.8, -96.8, mode="forecast")

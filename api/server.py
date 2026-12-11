@@ -25,6 +25,7 @@ from interfaces.parameters import (
     parse_time_window_hours,
 )
 from prediction.pipeline import predict_all
+from weather_sources.snapshots import WeatherDataUnavailable
 
 try:
     from fastapi import FastAPI, HTTPException
@@ -111,6 +112,8 @@ if FASTAPI_AVAILABLE:
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except WeatherDataUnavailable as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 else:
 
@@ -142,6 +145,8 @@ else:
                 )
             except ValueError as exc:
                 return _json_response(start_response, HTTPStatus.BAD_REQUEST, {"detail": str(exc)})
+            except WeatherDataUnavailable as exc:
+                return _json_response(start_response, HTTPStatus.SERVICE_UNAVAILABLE, {"detail": str(exc)})
 
             return _json_response(start_response, HTTPStatus.OK, payload)
 
