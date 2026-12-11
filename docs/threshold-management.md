@@ -1,0 +1,72 @@
+# Atmospheric optics threshold policy
+
+The predictor reports suitability scores with a separate input-quality estimate. The threshold decision uses the full-precision slot score, its input quality, and evidence from the spatial or directional samples that contributed to that score. The existing score, confidence, and model revision are preserved.
+
+## Use
+
+- Python accepts `threshold_mode` and `threshold_site` on `predict_all`.
+- The CLI accepts `--threshold-mode fixed|hybrid|adaptive|disabled`. Its existing `--site` value supplies a site ID when a threshold policy is selected.
+- The HTTP `/predict` endpoint accepts `threshold_mode` and `threshold_site`. Policy file paths are configured by the server.
+- Set `ATMOSPHERIC_OPTICS_THRESHOLD_CONFIG` to use a local policy file. The packaged policy covers all 17 phenomena and uses `hybrid` when a mode is unspecified. Output includes decisions when a mode or policy file is supplied.
+
+The decisions `none`, `watch`, and `alert` apply individually to the current, peak, and timeline slots. A watch is passive. An alert decision can qualify for delivery when gates and the separate alert service's delivery policy pass. The dashboard JSON includes the slot time, score, cutoff, gate evidence, input quality, and fallback reason.
+
+## Configuration and rationale
+
+The [packaged policy](../prediction/phenomenon_thresholds.json) contains the fixed watch and alert cutoffs, the hybrid floors, and the historical quantiles for each phenomenon. These cutoffs are engineering priors for the pilot. Enable email individually after reviewing the outcomes and watch volume for that phenomenon, site, weather mode, and model revision.
+
+Local files use the same schema and model revision. The override order is site + weather mode + lead, site + weather mode, weather mode + lead, weather mode, then the phenomenon defaults. This entry belongs in the policy's `overrides` array.
+
+```json
+{
+  "phenomenon": "halo",
+  "site": "field-a",
+  "mode": "observed",
+  "lead_hours": 0.5,
+  "thresholds": {
+    "fixed_alert": 0.5,
+    "min_alert_input_quality": 0.7
+  }
+}
+```
+
+- Fixed mode applies the configured cutoffs.
+- Hybrid mode applies the greater of each configured floor and its historical quantile. The alert cutoff is at least the watch cutoff.
+- Adaptive mode uses historical quantiles for diagnostics. Its decisions are ineligible for delivery.
+- Disabled mode emits inactive decisions. It skips threshold-history collection.
+
+Unknown source evidence can allow a watch when the score passes, while alerts require known evidence and sufficient slot input quality. Optional minimum P/V values use conservative minima across positive-weight, positive-scoring contributors. Measured or modeled dry antisource samples can contribute true zero scores to the reference distribution. Center rain is insufficient to qualify a directional bow.
+
+## Journal and historical thresholds
+
+The journal records scheduled and manual threshold samples for current requests. Cohorts isolate exact coordinates, the supplied site ID, mode, revision, scoring profile, exact lead, and cadence. The scoring profile represents spatial resolution, lightweight mode, regional weather, and the evaluated timeline. A UTC cadence bin prefers the first scheduled sample, with the earliest manual sample as fallback if there is no scheduled one. The index retains ineligible samples for auditing and excludes them when deriving quantiles.
+
+References use only earlier issue bins and a rolling 90-day lookback. Defaults require 30 days of span, 20 eligible days, at least 300 eligible samples, at least 100 positive samples, and 20 nominal upper-tail samples. For example, P97 requires at least 667 eligible samples and P98 requires at least 1,000. Degenerate, missing, stale, and insufficient references use fixed cutoffs. Snapshots are keyed by cohort, policy fingerprint, and the refresh time, which defaults to a UTC day. The default TTL is 48 hours.
+
+```bash
+python3 -m prediction.verification "$ATMOSPHERIC_OPTICS_JOURNAL" migrate-thresholds --dry-run
+python3 -m prediction.verification "$ATMOSPHERIC_OPTICS_JOURNAL" thresholds --window-days 90 --dry-run
+python3 -m prediction.verification "$ATMOSPHERIC_OPTICS_JOURNAL" replay --policy hybrid
+python3 -m prediction.verification "$ATMOSPHERIC_OPTICS_JOURNAL" replay RUN_ID --policy fixed
+python3 -m scripts.controlled_threshold_replay
+```
+
+Before writing an index migration, create a private SQLite backup using the SQLite online backup API or `sqlite3 FILE '.backup PRIVATE_BACKUP'`. Run `migrate-thresholds` without `--dry-run` to backfill archived structured samples. Earlier runs without gate evidence remain readable and are counted as legacy unknowns. Existing `label` and `report` commands still use current-slot observations. `prune-thresholds` applies the configured index retention, 180 days by default, while preserving the archived runs and labels.
+
+The threshold report summarizes coverage, zeros, score quantiles, candidate rates, gate-qualified rates, and episodes. Chronological replay compares the historical 0.8 cutoff, fixed priors, and the selected policy using only earlier history at each replay step. These are workload estimates. Labeled holdout data are required for estimates of forecast skill.
+
+## Alert service pilot
+
+Pass `--threshold-mode hybrid` or set the alert target's `threshold_mode` to `hybrid`. The scheduled launcher sets `ATMOSPHERIC_OPTICS_THRESHOLD_COLLECTION=scheduled` so the cadence index can distinguish scheduled samples. The alert service selects the best qualified slot, applies explicit cutoff overrides to that slot's score and gates, and logs why delivery was suppressed. The configured site continues with shadow delivery and an empty phenomenon opt-in list.
+
+The service groups candidate alerts into the existing per-run digest. Once delivery is enabled, episodes suppress duplicates, clear after two valid below-watch runs or a hard failure, and enforce the configured cooldown, quiet hours, and rolling daily candidate cap.
+
+## Implementation and verification
+
+The incremental optics patch starts from the post-physics working tree based on commit `40aa4424bf9c129598d3547c0f7fa2b76ec3573b` with model revision `physics-2026-12-10-r2`. The sibling patch starts from its pre-policy working tree based on `d2d7be2185797e5b15dbbfb62fc945899b295ff5`. The policy version is `thresholds-2026-12-v1`. The patches omit local configuration, the private journal, and deployment state.
+
+Run `python3 -m pytest -q` in each checkout. The synthetic A–H score comparison still matches the post-physics baseline. The first scheduled shadow run archived 102 samples across 17 phenomena and six leads and sent no email. The journal still lacks representative labeled coverage for calibration.
+
+The synthetic 52-day halo replay includes 1,248 samples, 1,207 eligible samples, and 269 eligible zero scores. Its final historical P97 is 0.958. Chronological replay produced 174 gate-qualified slots for the historical 0.8 rule, 475 for the fixed priors, and 299 for hybrid. These counts describe the synthetic workload.
+
+The clean patched checkouts passed 205 optics tests with one expected API fallback skip, and all 62 alert tests. Both patches passed `git apply --check`.
