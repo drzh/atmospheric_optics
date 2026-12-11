@@ -60,6 +60,14 @@ def _ensure_schema(connection: sqlite3.Connection) -> None:
         ON threshold_samples(schema_version, cohort, sample_bin, scheduled DESC, issued_at, run_id)
     """)
     connection.execute("""
+        CREATE INDEX IF NOT EXISTS threshold_samples_run
+        ON threshold_samples(schema_version, run_id)
+    """)
+    connection.execute("""
+        CREATE INDEX IF NOT EXISTS threshold_samples_valid
+        ON threshold_samples(schema_version, valid_at)
+    """)
+    connection.execute("""
         CREATE TABLE IF NOT EXISTS threshold_snapshots (
             schema_version INTEGER NOT NULL, cohort TEXT NOT NULL, policy TEXT NOT NULL,
             as_of TEXT NOT NULL, snapshot TEXT NOT NULL,

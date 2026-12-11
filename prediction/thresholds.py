@@ -30,6 +30,17 @@ class HistorySettings:
 
 
 @dataclass(frozen=True)
+class CalibrationSettings:
+    window_days: int = 180
+    min_train_positive: int = 10
+    min_train_negative: int = 10
+    min_holdout_positive: int = 5
+    min_holdout_negative: int = 5
+    score_compatible_revisions: tuple[str, ...] = ()
+
+
+
+@dataclass(frozen=True)
 class PhenomenonThresholds:
     fixed_watch: float
     fixed_alert: float
@@ -52,6 +63,7 @@ class ThresholdPolicy:
     phenomena: dict[str, PhenomenonThresholds]
     overrides: tuple[dict, ...]
     fingerprint: str
+    calibration: CalibrationSettings = CalibrationSettings()
 
     def resolve(self, phenomenon: str, site: str, weather_mode: str, lead_hours: float) -> PhenomenonThresholds:
         options = self.phenomena[phenomenon]
@@ -141,7 +153,7 @@ def load_policy(path: str | Path | None = None) -> ThresholdPolicy:
     if not isinstance(raw.get("policy_version"), str) or not raw["policy_version"].strip():
         raise ValueError("Threshold policy requires a version.")
     mode = normalize_threshold_mode(raw.get("mode", "hybrid"))
-    if raw.keys() - {"schema_version", "policy_version", "model_revision", "mode", "history", "defaults", "phenomena", "overrides"}:
+    if raw.keys() - {"schema_version", "policy_version", "model_revision", "mode", "history", "calibration", "defaults", "phenomena", "overrides"}:
         raise ValueError("Unknown threshold policy setting.")
     history = raw.get("history", {})
     if (
@@ -150,6 +162,17 @@ def load_policy(path: str | Path | None = None) -> ThresholdPolicy:
     ):
         raise ValueError("History settings must be known positive integers.")
     history = HistorySettings(**history)
+    calibration = raw.get("calibration", {})
+    if not isinstance(calibration, dict) or calibration.keys() - {item.name for item in fields(CalibrationSettings)}:
+        raise ValueError("Invalid calibration settings.")
+    compatible = calibration.get("score_compatible_revisions", [])
+    limits = {key: value for key, value in calibration.items() if key != "score_compatible_revisions"}
+    if (
+        not isinstance(compatible, list) or any(not isinstance(item, str) or not item.strip() for item in compatible)
+        or any(type(value) is not int or value <= 0 for value in limits.values())
+    ):
+        raise ValueError("Calibration limits must be positive integers and compatible revisions must be named strings.")
+    calibration = CalibrationSettings(**limits, score_compatible_revisions=tuple(compatible))
     defaults = raw.get("defaults", {})
     if not isinstance(defaults, dict) or defaults.keys() - {"min_alert_input_quality", "min_physical_support", "min_visibility", "notify"}:
         raise ValueError("Invalid global threshold defaults.")
@@ -183,7 +206,10 @@ def load_policy(path: str | Path | None = None) -> ThresholdPolicy:
             raise ValueError("Duplicate threshold override.")
         keys.add(key)
         _options(entry.get("thresholds"), phenomena[entry["phenomenon"]])
-    policy = ThresholdPolicy(raw["policy_version"], MODEL_REVISION, mode, history, phenomena, tuple(overrides), fingerprint(raw))
+    policy = ThresholdPolicy(
+        raw["policy_version"], MODEL_REVISION, mode, history, phenomena, tuple(overrides),
+        fingerprint(raw), calibration,
+    )
     # A separately valid pair of overrides can be incompatible after merging.
     for name, weather, site, lead in keys:
         sites = {site, *(key[2] for key in keys if key[:2] == (name, weather))}

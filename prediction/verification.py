@@ -461,6 +461,7 @@ def alert_thresholds(path, percentile=0.95):
 
 
 def main():
+    from prediction.calibration import calibration_report
     from prediction.observation_schedule import scheduled_looks
     from prediction.threshold_history import backfill, prune_samples, threshold_report
     from prediction.thresholds import THRESHOLD_MODES, load_policy
@@ -490,6 +491,9 @@ def main():
     stats.add_argument("--percentile", type=float, default=0.95)
     stats.add_argument("--threshold", type=float)
     stats.add_argument("--held-out-from", type=parse_at_time)
+    calibration = sub.add_parser("calibration", help="Report chronological skill and the selected calibration pool.")
+    calibration.add_argument("--as-of", type=parse_at_time)
+    calibration.add_argument("--held-out-from", type=parse_at_time)
     alerts = sub.add_parser("alert-thresholds")
     alerts.add_argument("--percentile", type=float, default=0.95)
     thresholds = sub.add_parser("thresholds", help="Inspect indexed coverage, cutoff candidates and workload.")
@@ -528,6 +532,11 @@ def main():
             result = backfill(args.database, dry_run=args.dry_run)
         elif args.command == "prune-thresholds":
             result = prune_samples(args.database, load_policy(), datetime.now(timezone.utc))
+        elif args.command == "calibration":
+            result = calibration_report(
+                args.database, load_policy(), args.as_of or datetime.now(timezone.utc),
+                held_out_from=args.held_out_from,
+            )
         elif args.command == "alert-thresholds":
             result = alert_thresholds(args.database, args.percentile)
         else:

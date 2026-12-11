@@ -63,6 +63,14 @@ To collect score-independent looks, choose a fixed cadence before viewing the da
 
 The verification report shows all, non-alert, and alert strata with number of looks, number seen, and Brier skill against climatology. Isotonic fitting uses scheduled, camera, and incidental looks only. Incidental observations can still be selective, so plan regular observation or fixed camera reviews.
 
+### Pooled calibration
+
+Run `calibration --held-out-from TIME` for held-out counts, Brier skill, and the chosen pooling level for each phenomenon. Pools keep the phenomenon, weather mode, and score profile fixed. The lookup tries site and lead bucket, lead bucket across sites, then phenomenon and mode across sites and leads. Forecast leads use 0–6, over 6–24, and over 24 hours. Each pool uses at most one prediction per site and valid UTC minute, selected by lead and issue time.
+
+Defaults require 10 positive and 10 negative training looks and five of each on the holdout. Without a supplied split, the holdout covers the latest 30% of observed UTC dates. By default, a model revision starts with fresh calibration. Set `calibration.score_compatible_revisions` to an explicit list only after establishing that the earlier revisions share the current score scale.
+
+Calibration pairs non-alert labels with indexed predictions for the same site, coordinates, phenomenon, and valid UTC minute. Forecasts must have been issued before their valid time. A prediction that crosses the train/holdout boundary is excluded. Current-slot legacy outcomes remain available in the verification report.
+
 ### API and retention
 
 The CLI journals when `ATMOSPHERIC_OPTICS_JOURNAL` points to a writable file. HTTP requests read existing threshold history without writing journal rows by default. Set `ATMOSPHERIC_OPTICS_API_JOURNAL=1` on the server to allow writes. Each process serializes writes over one SQLite connection using WAL mode and a busy timeout.
