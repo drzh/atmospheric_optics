@@ -48,11 +48,11 @@ def test_journal_replays_fractional_slots_and_evaluates_a_temporal_holdout(monke
         )
     labels = tmp_path / "camera.csv"
     labels.write_text(
-        "run_id,phenomenon,outcome,source\n"
-        f"{identifiers[0]},halo,seen,camera reviewed\n"
-        f"{identifiers[1]},halo,looked_not_seen,visual\n"
-        f"{identifiers[2]},halo,seen,camera reviewed\n"
-        f"{identifiers[3]},halo,looked_not_seen,camera reviewed\n",
+        "run_id,phenomenon,outcome,source,look_reason\n"
+        f"{identifiers[0]},halo,seen,camera reviewed,camera\n"
+        f"{identifiers[1]},halo,looked_not_seen,visual,scheduled\n"
+        f"{identifiers[2]},halo,seen,camera reviewed,camera\n"
+        f"{identifiers[3]},halo,looked_not_seen,camera reviewed,camera\n",
         encoding="utf-8",
     )
     assert verification.import_labels(database, labels) == 4
@@ -76,3 +76,32 @@ def test_journal_replays_fractional_slots_and_evaluates_a_temporal_holdout(monke
     [cutoff] = verification.alert_thresholds(database)
     assert cutoff["samples"] == 3
     assert cutoff["model_revision"] == result["model_revision"]
+
+
+def test_legacy_labels_keep_unknown_reason_and_report_separate_strata(tmp_path):
+    path = tmp_path / "legacy.sqlite"
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE runs (id TEXT PRIMARY KEY, payload TEXT)")
+        db.execute("CREATE TABLE outcomes (run_id TEXT, phenomenon TEXT, outcome TEXT, PRIMARY KEY(run_id, phenomenon))")
+        for day, score in enumerate((.2, .8, .95, .1, .9, .7), start=1):
+            payload = {"model_revision": verification.MODEL_REVISION, "result": {
+                "request": {"location": {"lat": 30, "lon": -95}, "mode": "observed",
+                            "prediction_time": f"2026-12-0{day}T18:00:00Z"},
+                "phenomena": [{"id": "halo", "current": {"probability": score}}],
+            }}
+            db.execute("INSERT INTO runs VALUES (?, ?)", (str(day), json.dumps(payload)))
+        db.execute("INSERT INTO outcomes VALUES ('6', 'halo', 'seen')")
+    for day, outcome, reason in (
+        (1, "looked_not_seen", "scheduled"), (2, "seen", "camera"),
+        (3, "looked_not_seen", "alert"), (4, "looked_not_seen", "incidental"), (5, "seen", "alert"),
+    ):
+        verification.label(path, str(day), "halo", outcome, look_reason=reason)
+    [summary] = verification.report(path, held_out_from=datetime(2026, 12, 4, tzinfo=timezone.utc))
+    assert summary["training_labels"] == 3
+    assert summary["calibration_training_labels"] == 2
+    assert summary["calibration"] == [(.2, 0), (.8, 1)]
+    assert summary["strata"]["all"]["looks"] == 3
+    assert summary["strata"]["non_alert"]["looks"] == 1
+    assert summary["strata"]["alert"]["seen"] == 1
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT look_reason FROM outcomes WHERE run_id='6'").fetchone() == ("unknown",)

@@ -79,9 +79,9 @@ def test_journal_outcomes_and_metrics(tmp_path, monkeypatch):
     monkeypatch.setattr("prediction.pipeline.get_solar_position", lambda *a: {"elevation":30,"azimuth":180})
     kwargs = dict(lat=32,lon=-96,illumination="solar",phenomena=("halo",),lightweight=True,time_window_hours=(0,),at_time=datetime(2026,12,10,tzinfo=timezone.utc))
     a,b,c = (predict_all(**kwargs) for _ in range(3))
-    label(db,a["run_id"],"halo","seen")
-    label(db,b["run_id"],"halo","looked_not_seen")
-    label(db,c["run_id"],"halo","did_not_look")
+    label(db,a["run_id"],"halo","seen",look_reason="scheduled")
+    label(db,b["run_id"],"halo","looked_not_seen",look_reason="scheduled")
+    label(db,c["run_id"],"halo","did_not_look",look_reason="scheduled")
     stats = report(db)[0]
     assert stats["samples"] == 3 and stats["labels"] == 2
     assert stats["roc_auc"] == .5 and stats["average_precision"] == .5

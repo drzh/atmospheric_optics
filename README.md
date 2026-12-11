@@ -713,14 +713,14 @@ Enable the local SQLite journal by setting `ATMOSPHERIC_OPTICS_JOURNAL` to a pri
 
 ```bash
 export ATMOSPHERIC_OPTICS_JOURNAL=/path/to/optics-journal.sqlite
-python3 -m prediction.verification "$ATMOSPHERIC_OPTICS_JOURNAL" label RUN_ID halo seen
+python3 -m prediction.verification "$ATMOSPHERIC_OPTICS_JOURNAL" label RUN_ID halo seen --look-reason scheduled
 python3 -m prediction.verification "$ATMOSPHERIC_OPTICS_JOURNAL" import-labels reviewed-camera-labels.csv
 python3 -m prediction.verification "$ATMOSPHERIC_OPTICS_JOURNAL" replay RUN_ID
 python3 -m prediction.verification "$ATMOSPHERIC_OPTICS_JOURNAL" report --held-out-from 2026-12-01
 python3 -m prediction.verification "$ATMOSPHERIC_OPTICS_JOURNAL" alert-thresholds > thresholds.json
 ```
 
-Feedback applies to the current slot. The CSV accepts `run_id,phenomenon,outcome,source` with outcomes `seen`, `looked_not_seen`, and `did_not_look`. The report excludes `did_not_look` from labeled metrics. Pass a chronological split to fit calibration on earlier labels and evaluate it on later ones. Replay accepts runs recorded with archived weather snapshots.
+Feedback applies to the current slot. The CSV accepts `run_id,phenomenon,outcome,source,look_reason` with outcomes `seen`, `looked_not_seen`, and `did_not_look`. The report excludes `did_not_look` from labeled metrics. Pass a chronological split to fit calibration on earlier labels and evaluate it on later ones. Replay accepts runs recorded with archived weather snapshots.
 
 The sibling alert provider accepts `verification_database` to journal runs and `verification_thresholds` to read peak-score cutoff proposals. An explicit target threshold takes precedence. Exported cutoffs describe the observed score distribution. Assess them on a representative labeled season before using them operationally. [December implementation notes](docs/model-improvements-2026-12-10.md)
 

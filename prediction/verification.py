@@ -25,6 +25,9 @@ from prediction.journal_db import journal_transaction
 LOGGER = logging.getLogger(__name__)
 MODEL_REVISION = "physics-2026-12-10-r2"
 OUTCOMES = ("seen", "looked_not_seen", "did_not_look")
+LOOK_REASONS = ("alert", "scheduled", "incidental", "camera")
+NON_ALERT_LOOKS = frozenset({"scheduled", "incidental", "camera"})
+LABEL_VALUES = {"seen": 1, "looked_not_seen": 0}
 LUNAR_PHENOMENA = {"lunar_halo", "lunar_pillar", "paraselenae", "lunar_corona", "moonbow"}
 THIN_CLOUD_PHENOMENA = {"halo", "parhelia", "lunar_halo", "paraselenae"}
 
@@ -59,8 +62,18 @@ def _connect(path):
         connection.execute("CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, payload TEXT NOT NULL)")
         connection.execute(
             "CREATE TABLE IF NOT EXISTS outcomes "
-            "(run_id TEXT, phenomenon TEXT, outcome TEXT, PRIMARY KEY(run_id, phenomenon))"
+            "(run_id TEXT, phenomenon TEXT, outcome TEXT, look_reason TEXT NOT NULL DEFAULT 'unknown', "
+            "labeled_at TEXT, PRIMARY KEY(run_id, phenomenon))"
         )
+        required = {"look_reason", "labeled_at"}
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(outcomes)")}
+        if not required <= columns:
+            connection.execute("BEGIN IMMEDIATE")
+            columns = {row[1] for row in connection.execute("PRAGMA table_info(outcomes)")}
+            if "look_reason" not in columns:
+                connection.execute("ALTER TABLE outcomes ADD COLUMN look_reason TEXT NOT NULL DEFAULT 'unknown'")
+            if "labeled_at" not in columns:
+                connection.execute("ALTER TABLE outcomes ADD COLUMN labeled_at TEXT")
         connection.execute(
             "CREATE TABLE IF NOT EXISTS outcome_sources "
             "(run_id TEXT, phenomenon TEXT, source TEXT, PRIMARY KEY(run_id, phenomenon))"
@@ -117,31 +130,36 @@ def record_run(result, points, slots, snapshots, location, spatial_resolution_km
         LOGGER.warning("Unable to journal prediction: %s", exc)
 
 
-def _label(connection, run_id, phenomenon, outcome, source):
+def _label(connection, run_id, phenomenon, outcome, source, look_reason):
     if outcome not in OUTCOMES:
         raise ValueError(f"Invalid outcome {outcome!r}")
+    if look_reason not in LOOK_REASONS:
+        raise ValueError(f"Look reason must be one of {', '.join(LOOK_REASONS)}.")
     row = connection.execute("SELECT payload FROM runs WHERE id = ?", (run_id,)).fetchone()
     if row is None or phenomenon not in {item["id"] for item in _decode_payload(row[0])["result"]["phenomena"]}:
         raise ValueError(f"Unknown run or phenomenon {run_id}/{phenomenon}")
-    connection.execute("INSERT OR REPLACE INTO outcomes VALUES (?, ?, ?)", (run_id, phenomenon, outcome))
+    connection.execute(
+        "INSERT OR REPLACE INTO outcomes (run_id, phenomenon, outcome, look_reason, labeled_at) VALUES (?, ?, ?, ?, ?)",
+        (run_id, phenomenon, outcome, look_reason, datetime.now(timezone.utc).isoformat(timespec="microseconds")),
+    )
     connection.execute("INSERT OR REPLACE INTO outcome_sources VALUES (?, ?, ?)", (run_id, phenomenon, source))
 
 
-def label(path, run_id, phenomenon, outcome, source="manual"):
+def label(path, run_id, phenomenon, outcome, source="manual", *, look_reason):
     with _connect(path) as connection:
-        _label(connection, run_id, phenomenon, outcome, source)
+        _label(connection, run_id, phenomenon, outcome, source, look_reason)
 
 
 def import_labels(path, csv_path):
     """Import human-reviewed camera or visual observations for the current slot."""
     with Path(csv_path).open(newline="", encoding="utf-8-sig") as data, _connect(path) as connection:
         rows = csv.DictReader(data)
-        fields = {"run_id", "phenomenon", "outcome", "source"}
-        if not fields.issubset(rows.fieldnames or ()):
-            raise ValueError("The labels CSV requires run_id, phenomenon, outcome, and source columns.")
+        fields = ("run_id", "phenomenon", "outcome", "source", "look_reason")
+        if not set(fields).issubset(rows.fieldnames or ()):
+            raise ValueError("The labels CSV requires run_id, phenomenon, outcome, source, and look_reason columns.")
         count = 0
         for row in rows:
-            values = [(row[name] or "").strip() for name in ("run_id", "phenomenon", "outcome", "source")]
+            values = [(row[name] or "").strip() for name in fields]
             if not all(values):
                 raise ValueError(f"Missing label fields on CSV line {rows.line_num}.")
             _label(connection, *values)
@@ -209,6 +227,7 @@ class Sample:
     outcome: int | None
     baseline: float | None
     peak_score: float | None
+    look_reason: str = "unknown"
 
 
 def _slot_features(payload, moment, phenomenon):
@@ -241,7 +260,12 @@ def _thin_cloud_baseline(phenomenon, features):
 def _samples(path):
     groups = defaultdict(list)
     with _connect(path) as connection:
-        labels = {(run, phenomenon): outcome for run, phenomenon, outcome in connection.execute("SELECT * FROM outcomes")}
+        labels = {
+            (run, phenomenon): (outcome, reason)
+            for run, phenomenon, outcome, reason in connection.execute(
+                "SELECT run_id, phenomenon, outcome, look_reason FROM outcomes",
+            )
+        }
         for run_id, raw in connection.execute("SELECT * FROM runs"):
             payload = _decode_payload(raw)
             result = payload["result"]
@@ -268,11 +292,11 @@ def _samples(path):
                     continue
                 group = (payload["model_revision"], location.get("lat"), location.get("lon"), request.get("mode"), phenomenon)
                 features = _slot_features(payload, stamp, phenomenon)
-                outcome = labels.get((run_id, phenomenon))
+                outcome, look_reason = labels.get((run_id, phenomenon), (None, "unknown"))
                 groups[group].append(Sample(
                     stamp, item["current"]["probability"] if eligible else None,
-                    {"seen": 1, "looked_not_seen": 0}.get(outcome),
-                    _thin_cloud_baseline(phenomenon, features), peak_score,
+                    LABEL_VALUES.get(outcome),
+                    _thin_cloud_baseline(phenomenon, features), peak_score, look_reason,
                 ))
     return groups
 
@@ -340,6 +364,35 @@ def _fit_isotonic(pairs):
     return [(upper, positives / count) for upper, positives, count in blocks]
 
 
+def _evaluated_pairs(rows, reasons=None):
+    return [
+        (row.score, row.outcome) for row in rows
+        if row.outcome is not None and (reasons is None or row.look_reason in reasons)
+    ]
+
+
+def _brier_against_climatology(training, evaluation):
+    climatology = mean(outcome for _, outcome in training) if training else None
+    if climatology is None or not evaluation:
+        return None, None
+    reference = mean((climatology - outcome)**2 for _, outcome in evaluation)
+    brier = mean((score - outcome)**2 for score, outcome in evaluation)
+    return reference, 1 - brier / reference if reference > 0 else None
+
+
+def _stratified_metrics(train, evaluation, cutoff):
+    strata = {}
+    for name, reasons in (("all", None), ("non_alert", NON_ALERT_LOOKS), ("alert", {"alert"})):
+        training = _evaluated_pairs(train, reasons)
+        pairs = _evaluated_pairs(evaluation, reasons)
+        climatology, skill = _brier_against_climatology(training, pairs)
+        strata[name] = {
+            "looks": len(pairs), "seen": sum(outcome for _, outcome in pairs),
+            "brier_climatology": climatology, "brier_skill": skill, **_metrics(pairs, cutoff),
+        }
+    return strata
+
+
 def report(path, percentile=0.95, threshold=None, held_out_from=None):
     """Evaluate eligible current slots, optionally with a chronological holdout."""
     if not 0 <= percentile <= 1 or (threshold is not None and not 0 <= threshold <= 1):
@@ -353,34 +406,38 @@ def report(path, percentile=0.95, threshold=None, held_out_from=None):
         evaluation = rows if held_out_from is None else [row for row in rows if row.time >= held_out_from]
         cutoff = _percentile((row.score for row in train), percentile)
         active = cutoff if threshold is None else threshold
-        training_pairs = [(row.score, row.outcome) for row in train if row.outcome is not None]
-        pairs = [(row.score, row.outcome) for row in evaluation if row.outcome is not None]
+        training_pairs = _evaluated_pairs(train)
+        pairs = _evaluated_pairs(evaluation)
         comparable = [row for row in evaluation if row.baseline is not None and row.outcome is not None]
         baseline = [(row.baseline, row.outcome) for row in comparable]
         baseline_metrics = _metrics(baseline, 0.5) if baseline else None
         if baseline_metrics is not None:
             baseline_metrics["samples"] = len(baseline)
             baseline_metrics["model_brier_same_cases"] = mean((row.score - row.outcome)**2 for row in comparable)
-        climatology = mean(y for _, y in training_pairs) if training_pairs else None
-        climatology_brier = mean((climatology - y)**2 for _, y in pairs) if pairs and climatology is not None else None
+        climatology_brier, _ = _brier_against_climatology(training_pairs, pairs)
         item = {
             "group": group, "samples": len(evaluation), "labels": len(pairs),
             "percentile_threshold": cutoff, "threshold": active,
             **_metrics(pairs, active),
             "thin_cloud_baseline": baseline_metrics,
+            "strata": _stratified_metrics(train, evaluation, active),
         }
         if held_out_from is None:
             item["climatology_brier_in_sample"] = climatology_brier
         else:
-            mapping = _fit_isotonic(training_pairs)
+            calibration_training = _evaluated_pairs(train, NON_ALERT_LOOKS)
+            calibration_evaluation = _evaluated_pairs(evaluation, NON_ALERT_LOOKS)
+            mapping = _fit_isotonic(calibration_training)
             calibrated = [
                 (next((rate for upper, rate in mapping if score <= upper), mapping[-1][1]), y)
-                for score, y in pairs
+                for score, y in calibration_evaluation
             ] if mapping else []
             item.update({
                 "held_out_from": held_out_from.isoformat(), "training_samples": len(train),
                 "training_labels": len(training_pairs), "climatology_brier": climatology_brier,
                 "calibration": mapping, "calibrated_metrics": _metrics(calibrated) if calibrated else None,
+                "calibration_stratum": "non_alert", "calibration_training_labels": len(calibration_training),
+                "calibration_evaluation_labels": len(calibration_evaluation),
             })
         output.append(item)
     return output
@@ -404,6 +461,7 @@ def alert_thresholds(path, percentile=0.95):
 
 
 def main():
+    from prediction.observation_schedule import scheduled_looks
     from prediction.threshold_history import backfill, prune_samples, threshold_report
     from prediction.thresholds import THRESHOLD_MODES, load_policy
 
@@ -415,8 +473,14 @@ def main():
     feedback.add_argument("phenomenon")
     feedback.add_argument("outcome", choices=OUTCOMES)
     feedback.add_argument("--source", default="manual")
+    feedback.add_argument("--look-reason", required=True, choices=LOOK_REASONS)
     labels = sub.add_parser("import-labels")
     labels.add_argument("csv")
+    scheduled = sub.add_parser("scheduled-looks", help="Select fixed-cadence observations without reading scores.")
+    scheduled.add_argument("--start", type=parse_at_time, required=True)
+    scheduled.add_argument("--end", type=parse_at_time, required=True)
+    scheduled.add_argument("--cadence-minutes", type=int, default=360)
+    scheduled.add_argument("--site")
     archived = sub.add_parser("replay")
     archived.add_argument("run_id", nargs="?")
     archived.add_argument("--policy", choices=THRESHOLD_MODES)
@@ -437,10 +501,12 @@ def main():
     args = parser.parse_args()
     try:
         if args.command == "label":
-            label(args.database, args.run_id, args.phenomenon, args.outcome, args.source)
+            label(args.database, args.run_id, args.phenomenon, args.outcome, args.source, look_reason=args.look_reason)
             return
         if args.command == "import-labels":
             result = {"labels_imported": import_labels(args.database, args.csv)}
+        elif args.command == "scheduled-looks":
+            result = scheduled_looks(args.database, args.start, args.end, args.cadence_minutes, args.site)
         elif args.command == "replay":
             if args.run_id is not None:
                 result = replay(args.database, args.run_id, args.policy)

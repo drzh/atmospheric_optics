@@ -55,6 +55,14 @@ Before writing an index migration, create a private SQLite backup using the SQLi
 
 The threshold report summarizes coverage, zeros, score quantiles, candidate rates, gate-qualified rates, and episodes. Chronological replay compares the historical 0.8 cutoff, fixed priors, and the selected policy using only earlier history at each replay step. These are workload estimates. Labeled holdout data are required for estimates of forecast skill.
 
+### Observation labels
+
+Label a current forecast slot with `label RUN_ID halo seen --look-reason scheduled`. Use `alert`, `scheduled`, `incidental`, or `camera` for new observations. Existing labels retain the reason `unknown`. For CSV imports, include `run_id,phenomenon,outcome,source,look_reason`.
+
+To collect score-independent looks, choose a fixed cadence before viewing the dashboard and keep scheduled looks even when conditions are poor. `scheduled-looks --start START --end END --cadence-minutes 360` lists the first scheduled request in each six-hour UTC block per site and mode, without scores. This also gives camera reviewers run IDs for fixed review times.
+
+The verification report shows all, non-alert, and alert strata with number of looks, number seen, and Brier skill against climatology. Isotonic fitting uses scheduled, camera, and incidental looks only. Incidental observations can still be selective, so plan regular observation or fixed camera reviews.
+
 ### API and retention
 
 The CLI journals when `ATMOSPHERIC_OPTICS_JOURNAL` points to a writable file. HTTP requests read existing threshold history without writing journal rows by default. Set `ATMOSPHERIC_OPTICS_API_JOURNAL=1` on the server to allow writes. Each process serializes writes over one SQLite connection using WAL mode and a busy timeout.

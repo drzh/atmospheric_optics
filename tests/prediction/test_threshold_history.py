@@ -155,3 +155,20 @@ def test_source_freshness_and_concurrent_snapshot_reuse(tmp_path):
     assert snapshots[0][1] is None
     with sqlite3.connect(db) as connection:
         assert connection.execute("SELECT count(*) FROM threshold_snapshots").fetchone()[0] == 1
+
+
+def test_scheduled_look_selection_uses_cadence_not_scores(tmp_path):
+    from prediction.observation_schedule import scheduled_looks
+
+    cohort = history.ThresholdCohort("r", "normal", "field-a", (30., -95.), "observed", "halo", 0, 60)
+    start = datetime(2026, 12, 10, 12, tzinfo=timezone.utc)
+    db = tmp_path / "look-schedule.sqlite"
+    _populate(db, [
+        _sample(cohort, start, .99, scheduled=False),
+        _sample(cohort, start + timedelta(minutes=5), 0),
+        _sample(cohort, start + timedelta(minutes=15), 1),
+        _sample(cohort, start + timedelta(hours=6, minutes=5), .5),
+    ])
+    looks = scheduled_looks(db, start, start + timedelta(hours=12), site="field-a")
+    assert [look["run_id"] for look in looks] == ["1", "3"]
+    assert all(look["look_reason"] == "scheduled" and "score" not in look for look in looks)
