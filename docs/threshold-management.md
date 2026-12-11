@@ -45,7 +45,7 @@ References use only earlier issue bins and a rolling 90-day lookback. Defaults r
 
 ```bash
 python3 -m prediction.verification "$ATMOSPHERIC_OPTICS_JOURNAL" migrate-thresholds --dry-run
-python3 -m prediction.verification "$ATMOSPHERIC_OPTICS_JOURNAL" thresholds --window-days 90 --dry-run
+python3 -m prediction.verification "$ATMOSPHERIC_OPTICS_JOURNAL" thresholds --window-days 90
 python3 -m prediction.verification "$ATMOSPHERIC_OPTICS_JOURNAL" replay --policy hybrid
 python3 -m prediction.verification "$ATMOSPHERIC_OPTICS_JOURNAL" replay RUN_ID --policy fixed
 python3 -m scripts.controlled_threshold_replay
@@ -68,5 +68,3 @@ The incremental optics patch starts from the post-physics working tree based on 
 Run `python3 -m pytest -q` in each checkout. The synthetic A–H score comparison still matches the post-physics baseline. The first scheduled shadow run archived 102 samples across 17 phenomena and six leads and sent no email. The journal still lacks representative labeled coverage for calibration.
 
 The synthetic 52-day halo replay includes 1,248 samples, 1,207 eligible samples, and 269 eligible zero scores. Its final historical P97 is 0.958. Chronological replay produced 174 gate-qualified slots for the historical 0.8 rule, 475 for the fixed priors, and 299 for hybrid. These counts describe the synthetic workload.
-
-The clean patched checkouts passed 205 optics tests with one expected API fallback skip, and all 62 alert tests. Both patches passed `git apply --check`.

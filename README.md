@@ -88,7 +88,6 @@ Forecast mode requires the system executable `wgrib2` to decode NOAA GRIB2 data.
 Run commands from the repo root:
 
 ```bash
-cd atmospheric_optics
 python3 cli/command.py --lat 32.8 --lon -96.8
 ```
 

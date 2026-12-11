@@ -434,7 +434,6 @@ def main():
     thresholds = sub.add_parser("thresholds", help="Inspect indexed coverage, cutoff candidates and workload.")
     thresholds.add_argument("--window-days", type=int)
     thresholds.add_argument("--as-of", type=parse_at_time)
-    thresholds.add_argument("--dry-run", action="store_true", help="Read-only inspection (the default).")
     migrate = sub.add_parser("migrate-thresholds", help="Backfill archived structured samples into the threshold index.")
     migrate.add_argument("--dry-run", action="store_true")
     sub.add_parser("prune-thresholds", help="Remove expired threshold index rows and snapshots. Preserve archived runs and feedback.")

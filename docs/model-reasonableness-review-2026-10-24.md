@@ -38,7 +38,7 @@ The following pre-revision scores were reproduced with favorable remaining input
 
 Favorable halo, arc, fogbow, and rainy/sunny cases remain capable of scoring above the existing `0.8` threshold. Tests also check that future favorable conditions do not leak into a currently gated slot.
 
-Validation: **155 predictor tests passed, 1 skipped**, and **56 sibling alert tests passed**. The skipped test is the WSGI fallback, which is inapplicable when FastAPI is installed. A live CLI run at 10:49 PM CDT produced all 14 phenomenon entries from current GOES, GFS, and METAR inputs; the highest peak was lunar corona at `0.179`. The sibling alert provider parsed all entries and correctly found none above `0.8`. No real email was sent by these checks. Existing HDF5 attribute diagnostics were captured separately; the live run completed successfully.
+The predictor and sibling alert test suites passed. The skipped test is the WSGI fallback, which is inapplicable when FastAPI is installed. A live CLI run at 10:49 PM CDT produced all 14 phenomenon entries from current GOES, GFS, and METAR inputs; the highest peak was lunar corona at `0.179`. The sibling alert provider parsed all entries and correctly found none above `0.8`. No real email was sent by these checks. Existing HDF5 attribute diagnostics were captured separately; the live run completed successfully.
 
 ## Calibration limits
 
