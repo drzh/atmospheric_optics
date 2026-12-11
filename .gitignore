@@ -1,0 +1,15 @@
+.github/
+doc/
+.tmp/
+data_cache/
+*.nc
+*.grib2
+*.sqlite
+*.sqlite3
+*.pyc
+__pycache__/
+.pytest_cache/
+*.egg-info/
+.venv/
+build/
+dist/
