@@ -3,20 +3,26 @@
 from __future__ import annotations
 
 import math
+import os
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Lock
 from typing import Callable, Iterable
 
 from clouds.classification import build_cloud_classification_payload
+from prediction.cloud_paths import project_cloud_evidence
+from prediction.decision_evidence import aggregate_evidence, point_evidence
+from prediction.threshold_history import ThresholdCohort, load_snapshots, make_sample
+from prediction.thresholds import GateEvidence, evaluate_threshold, fingerprint, load_policy, normalize_threshold_mode
 from prediction.spatial_sampling import (
     SpatialSample,
     adaptive_radius,
     aggregate_probabilities,
     aggregation_for,
     directional_cloud_context,
+    antisolar_rain_context,
     generate_samples,
     radius_for,
     spatial_context as build_spatial_context,
@@ -36,11 +42,13 @@ from weather_sources.snapshots import (
     get_weather_snapshot,
 )
 from features.extraction import compute_features
+from interfaces.parameters import normalize_time_offsets, normalize_weather_mode
 from optics_models.combination import ModelComponents
 from optics_models.corona import predict_solar_corona
 from optics_models.circumzenithal_arc import predict_cza
 from optics_models.halo import predict_halo, predict_parhelia
 from optics_models.ice_crystals import (
+    PILLAR_MIN_ELEVATION,
     predict_circumhorizontal_arc,
     predict_sun_pillar,
     predict_upper_tangent_arc,
@@ -106,6 +114,8 @@ SOURCE_METADATA: dict[str, dict[str, str]] = {
     "goes": {"label": "GOES", "kind": "satellite"},
     "metar": {"label": "METAR", "kind": "surface_observation"},
     "gfs": {"label": "GFS", "kind": "forecast_model"},
+    "hrrr": {"label": "HRRR", "kind": "forecast_model"},
+    "mrms": {"label": "MRMS", "kind": "radar"},
 }
 PHENOMENON_FEATURES: dict[str, tuple[str, ...]] = {
     "solar_corona": ("source_elevation", "source_visible", "cloud_optical_thickness", "cloud_variability"),
@@ -133,7 +143,7 @@ PHENOMENON_FEATURES: dict[str, tuple[str, ...]] = {
         "cloud_optical_thickness",
         "solar_elevation",
     ),
-    "crepuscular_rays": ("cirrus_coverage", "cloud_variability", "sun_visible", "cloud_optical_thickness", "solar_elevation"),
+    "crepuscular_rays": ("cloud_cover_total", "cloud_variability", "sun_visible", "cloud_optical_thickness", "solar_elevation"),
     "rainbow": ("precipitation", "sun_visible", "cloud_optical_thickness", "solar_elevation"),
     "fogbow": ("fog_presence", "surface_visibility", "precipitation", "sun_visible", "cloud_optical_thickness", "solar_elevation"),
     "lunar_halo": ("ice_presence", "thin_cirrus", "source_visible", "brightness_factor", "cloud_optical_thickness", "source_elevation", "moon_phase", "sky_darkness"),
@@ -172,6 +182,11 @@ class PredictorCaches:
     point_cache: dict[tuple[float, float, str, str], "PointEvaluation"] = field(default_factory=dict)
     snapshot_lock: Lock = field(default_factory=Lock)
     point_lock: Lock = field(default_factory=Lock)
+    slot_records: list[dict] = field(default_factory=list)
+    snapshot_provider: Callable[..., WeatherSnapshot] | None = None
+    journal: bool = False
+    decision_evidence: bool = False
+    threshold_samples: list[dict] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -190,6 +205,8 @@ class PhenomenonTimeEvaluation:
     reason_features: dict[str, float]
     confidence_components: dict[str, float]
     debug: dict[str, float]
+    gates: GateEvidence = field(default_factory=GateEvidence)
+    sources: tuple[SourceAttribution, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -206,24 +223,62 @@ def predict_all(
     mode: str = "forecast",
     keep_downloaded_files: bool = False,
     download_dir: str | Path | None = None,
-    time_window_hours: Iterable[int] | None = None,
+    time_window_hours: Iterable[int | float] | None = None,
     spatial_resolution_km: float | None = None,
     lightweight: bool = False,
     debug: bool = False,
     phenomena: Iterable[str] | None = None,
     illumination: str = DEFAULT_ILLUMINATION,
+    *,
+    threshold_mode: str | None = None,
+    threshold_site: str | None = None,
+    _snapshot_provider: Callable[..., WeatherSnapshot] | None = None,
+    _threshold_journal: str | Path | None = None,
+    _threshold_issued_at: datetime | None = None,
+    _threshold_score_profile: str | None = None,
 ) -> dict[str, object]:
     """Predict all supported atmospheric optics probabilities."""
+
+    from prediction.verification import MODEL_REVISION, journal_enabled, record_run
 
     generated_at = datetime.now(timezone.utc)
     prediction_time = _resolve_prediction_time(at_time)
     resolved_time_window_hours = _normalize_time_window_hours(time_window_hours)
     resolved_spatial_resolution_km = _normalize_spatial_resolution_km(spatial_resolution_km)
+    policy = load_policy() if threshold_mode is not None or os.getenv("ATMOSPHERIC_OPTICS_THRESHOLD_CONFIG") else None
+    method = normalize_threshold_mode(threshold_mode if threshold_mode is not None else policy.mode) if policy else None
     resolved_illuminations = _normalize_illuminations(illumination)
     active_phenomena = _phenomena_for_illuminations(resolved_illuminations)
     selected_phenomena = _normalize_selected_phenomena(phenomena, active_phenomena)
     predictors = _prediction_functions()
-    caches = PredictorCaches()
+    caches = PredictorCaches(
+        snapshot_provider=_snapshot_provider, journal=_snapshot_provider is None and journal_enabled(),
+        decision_evidence=policy is not None,
+    )
+    history_path = _threshold_journal if _snapshot_provider else os.getenv("ATMOSPHERIC_OPTICS_JOURNAL")
+    issued = _threshold_issued_at or generated_at
+    cohorts = {}
+    references = {}
+    history_fallback = None
+    if policy is not None:
+        profile = _threshold_score_profile or fingerprint({
+            "lightweight": lightweight, "spacing_km": resolved_spatial_resolution_km,
+            "regional_weather": os.getenv("ATMOSPHERIC_OPTICS_REGIONAL_WEATHER") == "1",
+            "timeline_hours": resolved_time_window_hours,
+        })
+        location = (float(lat), float(lon))
+        site = threshold_site.strip() if threshold_site else ""
+        cohorts = {
+            (name, hour): ThresholdCohort(
+                MODEL_REVISION, profile, site, location, normalize_weather_mode(mode), name, float(hour),
+                policy.history.sample_interval_minutes,
+            )
+            for name in selected_phenomena for hour in resolved_time_window_hours
+        }
+        if method in {"hybrid", "adaptive"}:
+            references, history_fallback = load_snapshots(
+                history_path, list(cohorts.values()), policy, issued, persist=_snapshot_provider is None,
+            )
     payloads: list[dict[str, object]] = []
     for resolved_illumination in resolved_illuminations:
         illumination_phenomena = _phenomena_for_illumination(resolved_illumination)
@@ -252,6 +307,7 @@ def predict_all(
                 illumination=resolved_illumination,
                 predictors=predictors,
                 caches=caches,
+                threshold_context=(policy, method, cohorts, references, history_fallback, issued) if policy else None,
             )
         )
 
@@ -287,6 +343,16 @@ def predict_all(
         time_window_hours=resolved_time_window_hours,
     )
 
+    result["score_type"] = "uncalibrated_suitability"
+    result["confidence_type"] = "input_quality"
+    result["model_revision"] = MODEL_REVISION
+    if policy is not None:
+        result.update(calibrated=False, threshold_schema_version=1, threshold_policy_version=policy.version, threshold_mode=method)
+    if caches.journal:
+        record_run(
+            result, caches.point_cache, caches.slot_records, caches.snapshot_cache,
+            (lat, lon), resolved_spatial_resolution_km, caches.threshold_samples,
+        )
     return result
 
 
@@ -299,7 +365,7 @@ def _predict_for_illumination(
     mode: str,
     keep_downloaded_files: bool,
     download_dir: str | Path | None,
-    resolved_time_window_hours: tuple[int, ...],
+    resolved_time_window_hours: tuple[int | float, ...],
     resolved_spatial_resolution_km: float | None,
     lightweight: bool,
     debug: bool,
@@ -308,6 +374,7 @@ def _predict_for_illumination(
     illumination: str,
     predictors: dict[str, PredictionFunction],
     caches: PredictorCaches,
+    threshold_context: tuple | None,
 ) -> dict[str, object]:
     center_snapshot = _load_weather_snapshot(
         lat,
@@ -333,7 +400,7 @@ def _predict_for_illumination(
             caches=caches,
             spatial_resolution_km=resolved_spatial_resolution_km,
             lightweight=lightweight,
-            include_debug=debug,
+            include_debug=debug or caches.journal,
             phenomena=selected_phenomena,
             illumination=illumination,
         )
@@ -409,6 +476,7 @@ def _predict_for_illumination(
         current_payload: dict[str, object] = {
             "probability": current_probability,
             "confidence": confidence,
+            "input_quality": confidence,
             "confidence_components": _round_numeric_mapping(confidence_components),
             "reason": _build_reason(phenomenon, current_evaluation.reason_features, current_probability),
             "spatial_context": _round_numeric_mapping(current_evaluation.spatial_context),
@@ -419,26 +487,49 @@ def _predict_for_illumination(
             azimuth = _numeric_or_nan(current_evaluation.reason_features.get("solar_azimuth"))
             if math.isfinite(azimuth):
                 current_payload["viewing_azimuth"] = _round_output_float((azimuth + (0.0 if phenomenon == "solar_corona" else 180.0)) % 360.0)
-        result["phenomena"].append(
+        peak_payload = {"probability": peak_probability, "time": peak_time}
+        timeline_payload = [
             {
-                "id": phenomenon,
-                "label": PHENOMENON_METADATA[phenomenon]["label"],
-                "category": PHENOMENON_METADATA[phenomenon]["category"],
-                "current": current_payload,
-                "peak": {
-                    "probability": peak_probability,
-                    "time": peak_time,
-                },
-                "timeline": [
-                    {
-                        "label": time_slot.label,
-                        "offset_hours": resolved_time_window_hours[index],
-                        "probability": phenomenon_timeline[time_slot.label],
-                    }
-                    for index, time_slot in enumerate(time_slot_evaluations)
-                ],
+                "label": time_slot.label,
+                "offset_hours": resolved_time_window_hours[index],
+                "probability": phenomenon_timeline[time_slot.label],
             }
-        )
+            for index, time_slot in enumerate(time_slot_evaluations)
+        ]
+        if threshold_context is not None:
+            policy, method, cohorts, references, fallback, issued = threshold_context
+            scheduled = os.getenv("ATMOSPHERIC_OPTICS_THRESHOLD_COLLECTION") == "scheduled"
+            contemporaneous = abs((prediction_time - issued).total_seconds()) < policy.history.sample_interval_minutes * 60
+            for index, (slot, timeline) in enumerate(zip(time_slot_evaluations, timeline_payload)):
+                lead = resolved_time_window_hours[index]
+                cohort = cohorts[phenomenon, lead]
+                options = policy.resolve(phenomenon, cohort.site_id, cohort.weather_mode, lead)
+                reference = references.get(cohort.key)
+                evaluation = slot.phenomena[phenomenon]
+                components = {**evaluation.confidence_components, "temporal": temporal_component}
+                gates = replace(evaluation.gates, input_quality=_compose_confidence(components))
+                decision = evaluate_threshold(smoothed_timeline[index], gates, options, method, reference, fallback)
+                decision["valid_at"] = slot.target_time.isoformat().replace("+00:00", "Z")
+                timeline.update(decision=decision, input_quality=_round_output_float(gates.input_quality))
+                if index == 0:
+                    current_payload["decision"] = decision
+                if index == peak_index:
+                    peak_decision = evaluate_threshold(peak_probability_value, gates, options, method, reference, fallback)
+                    peak_decision["valid_at"] = decision["valid_at"]
+                    peak_payload.update(decision=peak_decision, input_quality=timeline["input_quality"])
+                if caches.journal and contemporaneous and method != "disabled":
+                    caches.threshold_samples.append(make_sample(
+                        cohort, issued, slot.target_time, raw_timeline[index], decision,
+                        [_source_payload(source) for source in evaluation.sources], scheduled=scheduled,
+                    ))
+        result["phenomena"].append({
+            "id": phenomenon,
+            "label": PHENOMENON_METADATA[phenomenon]["label"],
+            "category": PHENOMENON_METADATA[phenomenon]["category"],
+            "current": current_payload,
+            "peak": peak_payload,
+            "timeline": timeline_payload,
+        })
 
     return result
 
@@ -449,7 +540,7 @@ def _request_payload(
     *,
     mode: str,
     prediction_time: datetime,
-    time_window_hours: tuple[int, ...],
+    time_window_hours: tuple[int | float, ...],
     spatial_resolution_km: float | None,
     lightweight: bool,
     debug: bool,
@@ -573,21 +664,8 @@ def _finite_feature(features: dict[str, float], key: str) -> float | None:
     return value
 
 
-def _normalize_time_window_hours(time_window_hours: Iterable[int] | None) -> tuple[int, ...]:
-    if time_window_hours is None:
-        return TIME_WINDOW_HOURS
-
-    normalized_hours = {0}
-    for value in time_window_hours:
-        try:
-            hour = int(value)
-        except (TypeError, ValueError):
-            continue
-        if hour < 0 or hour > MAX_TIME_WINDOW_HOURS:
-            continue
-        normalized_hours.add(hour)
-
-    return tuple(sorted(normalized_hours))
+def _normalize_time_window_hours(time_window_hours: Iterable[int | float] | None) -> tuple[int | float, ...]:
+    return normalize_time_offsets(time_window_hours, TIME_WINDOW_HOURS, MAX_TIME_WINDOW_HOURS)
 
 
 def _normalize_spatial_resolution_km(spatial_resolution_km: float | None) -> float | None:
@@ -736,6 +814,8 @@ def _evaluate_time_slot(
         include_debug=include_debug,
         phenomena=phenomena,
         illumination=illumination,
+        trace_source_path=not lightweight,
+        project_clouds=not lightweight,
     )
     samples_by_phenomenon, radii_by_phenomenon = _samples_by_phenomenon(
         lat,
@@ -810,13 +890,33 @@ def _evaluate_time_slot(
             for point_evaluation in grid_evaluations
         ]
         reason_features = dict(center_point_evaluation.features)
+        directional_features = None
         if phenomenon == "anticrepuscular_rays":
             cloud_context = directional_cloud_context(
                 samples, [evaluation.features.get("cloud_cover_total", math.nan) for evaluation in grid_evaluations],
                 solar_azimuth=source_azimuth,
             )
             reason_features.update(cloud_context)
-            raw_probabilities = [predictors[phenomenon]({**evaluation.features, **cloud_context}) for evaluation in grid_evaluations]
+            directional_features = [{**evaluation.features, **cloud_context} for evaluation in grid_evaluations]
+            raw_probabilities = [predictors[phenomenon](features) for features in directional_features]
+        if phenomenon == "fogbow":
+            fog_sides = directional_cloud_context(
+                samples, [evaluation.features.get("fog_presence", math.nan) for evaluation in grid_evaluations],
+                solar_azimuth=source_azimuth,
+            )
+            source_fog = fog_sides["source_cloud_fraction"]
+            opposite_fog = fog_sides["antisolar_cloud_fraction"]
+            if math.isfinite(source_fog) and math.isfinite(opposite_fog):
+                reason_features["antisolar_fog_presence"] = opposite_fog
+                reason_features["antisolar_fog_contrast"] = max(0.0, opposite_fog - source_fog)
+            directional_features = [reason_features] * len(samples)
+            raw_probabilities = [predictors[phenomenon](reason_features)] * len(samples)
+        if phenomenon in {"rainbow", "secondary_rainbow", "moonbow"}:
+            rain_context = antisolar_rain_context(samples, [evaluation.features.get("precipitation", math.nan) for evaluation in grid_evaluations], source_azimuth)
+            reason_features.update(rain_context)
+            # Score the observer's path, not the visibility at a remote shower.
+            directional_features = [reason_features] * len(samples)
+            raw_probabilities = [predictors[phenomenon](reason_features)] * len(samples)
         weights = spatial_weights(
             phenomenon,
             samples,
@@ -832,6 +932,8 @@ def _evaluate_time_slot(
         )
         if phenomenon == "anticrepuscular_rays":
             spatial_context.update({key: value for key, value in cloud_context.items() if math.isfinite(value)})
+        if phenomenon in {"rainbow", "secondary_rainbow", "moonbow"}:
+            spatial_context.update({key: value for key, value in rain_context.items() if math.isfinite(value)})
         center_evaluation = _center_point_evaluation(grid_evaluations)
         confidence_components = _base_confidence_components(
             phenomenon,
@@ -841,18 +943,46 @@ def _evaluate_time_slot(
             predictor=predictors[phenomenon],
             spatial_consistency=float(spatial_context.get("spatial_consistency", 0.0)),
         )
+        gates = GateEvidence()
+        if caches.decision_evidence:
+            if phenomenon in {"rainbow", "secondary_rainbow", "moonbow", "fogbow"}:
+                observer = point_evidence(
+                    phenomenon, _model_components_for_debug(predictors[phenomenon], reason_features),
+                    reason_features, center_evaluation.weather,
+                )
+                evidence = [observer] * len(samples)
+            elif directional_features is None:
+                evidence = [
+                    point_evidence(phenomenon, point.debug_components.get(phenomenon), point.features, point.weather)
+                    for point in grid_evaluations
+                ]
+            else:
+                evidence = [
+                    point_evidence(
+                        phenomenon, _model_components_for_debug(predictors[phenomenon], features), features,
+                        point.weather,
+                    )
+                    for point, features in zip(grid_evaluations, directional_features)
+                ]
+            gates = aggregate_evidence(evidence, raw_probabilities, weights)
         phenomenon_evaluations[phenomenon] = PhenomenonTimeEvaluation(
+            gates=gates,
+            sources=tuple(dict.fromkeys(source for point in grid_evaluations for source in point.sources))
+            if caches.decision_evidence else (),
             probability=aggregate_probabilities(raw_probabilities, aggregation_for(phenomenon), weights=weights),
             spatial_context=spatial_context,
             reason_features=reason_features,
             confidence_components=confidence_components,
             debug=_debug_payload(
                 _model_components_for_debug(predictors[phenomenon], reason_features)
-                if include_debug and phenomenon == "anticrepuscular_rays"
+                if include_debug and phenomenon in {"anticrepuscular_rays", "rainbow", "secondary_rainbow", "moonbow", "fogbow"}
                 else center_evaluation.debug_components.get(phenomenon)
             ),
         )
 
+    # Preserve actual post-directional observer terms for verification.
+    if caches.journal:
+        caches.slot_records.append({"time": target_time.isoformat(), "illumination": illumination, "phenomena": {name: {"score": value.probability, "features": value.reason_features, "components": value.debug} for name, value in phenomenon_evaluations.items()}})
     return TimeSlotEvaluation(
         label=label,
         target_time=target_time,
@@ -884,7 +1014,7 @@ def _samples_by_phenomenon(
             lat,
             lon,
             radius_km,
-            spatial_resolution_km=spatial_resolution_km,
+            spatial_resolution_km=(min(spatial_resolution_km or 14.0, 14.0) if phenomenon in {"rainbow", "secondary_rainbow", "moonbow"} else spatial_resolution_km),
         )
     return samples_by_phenomenon, radii_by_phenomenon
 
@@ -919,6 +1049,8 @@ def _evaluate_point(
     include_debug: bool,
     phenomena: tuple[str, ...],
     illumination: str,
+    trace_source_path: bool = False,
+    project_clouds: bool = True,
 ) -> PointEvaluation:
     cache_key = (
         round(lat, 4),
@@ -932,35 +1064,36 @@ def _evaluate_point(
     if cached_evaluation is not None:
         return cached_evaluation
 
-    weather_snapshot = _load_weather_snapshot(
-        lat,
-        lon,
-        mode=mode,
-        target_time=target_time,
-        prediction_time=prediction_time,
-        keep_downloaded_files=keep_downloaded_files,
-        download_dir=download_dir,
-        caches=caches,
-    )
-    features = _compute_features_for_time(
-        lat,
-        lon,
-        weather=weather_snapshot.weather,
-        prediction_time=target_time,
-        illumination=illumination,
-    )
+    def load_snapshot(point_lat: float, point_lon: float) -> WeatherSnapshot:
+        return _load_weather_snapshot(
+            point_lat, point_lon, mode=mode, target_time=target_time,
+            prediction_time=prediction_time, keep_downloaded_files=keep_downloaded_files,
+            download_dir=download_dir, caches=caches,
+        )
+
+    weather_snapshot = load_snapshot(lat, lon)
+    solar = get_solar_position(lat, lon, target_time)
+    source = get_lunar_position(lat, lon, target_time) if illumination == "lunar" else solar
+    weather = weather_snapshot.weather
+    if project_clouds:
+        weather = project_cloud_evidence(
+            weather, lat, lon, target_time, prediction_time, source,
+            lambda point_lat, point_lon: load_snapshot(point_lat, point_lon).weather,
+            trace_source_path=trace_source_path,
+        )
+    features = compute_features(weather, source, illumination=illumination, solar=solar)
     probabilities: dict[str, float] = {}
     debug_components: dict[str, ModelComponents] = {}
     for phenomenon in phenomena:
         predictor = predictors[phenomenon]
         probabilities[phenomenon] = predictor(features)
-        if include_debug:
+        if include_debug or caches.decision_evidence:
             components = _model_components_for_debug(predictor, features)
             if components is not None:
                 debug_components[phenomenon] = components
 
     point_evaluation = PointEvaluation(
-        weather=weather_snapshot.weather,
+        weather=weather,
         sources=weather_snapshot.sources,
         features=features,
         probabilities=probabilities,
@@ -1005,7 +1138,8 @@ def _load_weather_snapshot(
     if cached_snapshot is not None:
         return cached_snapshot
 
-    loaded_snapshot = get_weather_snapshot(
+    provider = caches.snapshot_provider or get_weather_snapshot
+    loaded_snapshot = provider(
         lat,
         lon,
         mode=mode,
@@ -1018,22 +1152,7 @@ def _load_weather_snapshot(
         return caches.snapshot_cache[cache_key]
 
 
-def _compute_features_for_time(
-    lat: float,
-    lon: float,
-    *,
-    weather: dict[str, object],
-    prediction_time: datetime,
-    illumination: str,
-) -> dict[str, float]:
-    solar = get_solar_position(lat, lon, prediction_time)
-    if illumination == "lunar":
-        lunar = get_lunar_position(lat, lon, prediction_time)
-        return compute_features(weather, lunar, illumination="lunar", solar=solar)
-    return compute_features(weather, solar, illumination="solar")
-
-
-def _time_window_label(hour_offset: int) -> str:
+def _time_window_label(hour_offset: int | float) -> str:
     if hour_offset == 0:
         return "now"
     return f"{hour_offset}h"
@@ -1128,10 +1247,14 @@ def _feature_quality(
     if feature_name == "cirrus_coverage":
         return 1.0 if math.isfinite(cirrus_source) else 0.0
     if feature_name == "cloud_optical_thickness":
+        if math.isfinite(_raw_nonnegative(weather.get("cloud_optical_depth"))):
+            return 1.0
+        if math.isfinite(condensate_proxy):
+            return 0.7
         if math.isfinite(optical_thickness):
             return 1.0
-        if math.isfinite(condensate_proxy) or math.isfinite(humidity_250):
-            return 0.7
+        if math.isfinite(humidity_250):
+            return 0.6
         if math.isfinite(cirrus_source):
             return 0.4
         return 0.0
@@ -1143,6 +1266,8 @@ def _feature_quality(
             + _feature_quality("cloud_optical_thickness", features=features, weather=weather)
         ) / 2.0
     if feature_name == "ice_presence":
+        if math.isfinite(_raw_fraction(weather.get("ice_phase"))):
+            return 1.0
         layer_quality_terms = [1.0 for value in ice_levels if math.isfinite(value)]
         if layer_quality_terms:
             return sum(layer_quality_terms) / 3.0
@@ -1163,8 +1288,9 @@ def _feature_quality(
             return 0.8
         return 0.5
     if feature_name == "cloud_variability":
-        cloud_grid = weather.get("cloud_cover_grid", weather.get("cloud_variability"))
-        if _has_cloud_variability_input(cloud_grid):
+        if any(_has_cloud_variability_input(weather.get(key)) for key in (
+            "total_cloud_cover_grid", "cloud_cover_grid", "cloud_variability",
+        )):
             return 1.0
         return 0.5 if math.isfinite(float(features.get("cloud_variability", math.nan))) else 0.0
     if feature_name in {"solar_elevation", "sun_visible", "sun_visibility"}:
@@ -1174,7 +1300,11 @@ def _feature_quality(
     if feature_name in {"moon_elevation", "moon_phase", "moon_visible", "moon_illuminance", "sky_darkness", "brightness_factor"}:
         return _feature_is_available(features.get(feature_name))
     if feature_name == "precipitation":
-        return 1.0 if math.isfinite(_raw_nonnegative(weather.get("precipitation"))) else 0.0
+        if (_finite_feature(features, "antisolar_rain_samples") or 0) > 0:
+            return 1.0
+        if not math.isfinite(_raw_nonnegative(weather.get("precipitation"))):
+            return 0.0
+        return 1.0 if math.isfinite(_raw_fraction(weather.get("rain_phase_confirmed"))) else 0.6
     if feature_name == "surface_visibility":
         return 1.0 if math.isfinite(_raw_nonnegative(weather.get("surface_visibility"))) else 0.0
     if feature_name == "fog_presence":
@@ -1186,8 +1316,9 @@ def _source_quality(source_names: tuple[str, ...]) -> float:
     source_set = {source_name.strip().lower() for source_name in source_names if source_name}
     goes_available = 1.0 if any(source_name.startswith("goes") for source_name in source_set) else 0.0
     metar_available = 1.0 if "metar" in source_set else 0.0
-    gfs_available = 1.0 if "gfs" in source_set else 0.0
-    return _clamp_unit_interval(((1.0 * goes_available) + (0.9 * metar_available) + (0.7 * gfs_available)) / 3.0)
+    radar_available = 1.0 if "mrms" in source_set else 0.0
+    model_quality = 0.8 if "hrrr" in source_set else 0.7 if "gfs" in source_set else 0.0
+    return _clamp_unit_interval((goes_available + 0.9 * max(metar_available, radar_available) + model_quality) / 3.0)
 
 
 def _compute_feature_stability(
@@ -1282,7 +1413,7 @@ def _build_reason(phenomenon: str, features: dict[str, float], probability: floa
             return "Thin-cloud optical-depth evidence is missing for a solar corona."
         if _sun_obscured(features):
             return "Cloud thickness or limited sunlight suppresses solar-corona visibility."
-        if not 0.1 <= float(features.get("cloud_optical_thickness", 0.0)) <= 0.6:
+        if not 0.0 < float(features.get("cloud_optical_thickness", 0.0)) <= 0.15:
             return "Cloud thickness is outside the favored solar-corona range; particle-size uniformity remains uncertain."
         return "Thin cloud and visible sunlight support solar-corona conditions; particle-size uniformity remains uncertain."
     if phenomenon == "anticrepuscular_rays":
@@ -1301,7 +1432,7 @@ def _build_reason(phenomenon: str, features: dict[str, float], probability: floa
         elevation = float(features.get("source_elevation", math.nan))
         if not 0.0 <= elevation < 54.0:
             return "The sun is outside the above-horizon secondary-bow elevation range (0 to 54 degrees)."
-        if float(features.get("precipitation", 0.0)) <= 0.1:
+        if _rain_rate_for_reason(features) <= 0.1:
             return "Secondary-rainbow conditions require liquid precipitation and visible sunlight."
         if _sun_obscured(features):
             return "Rain is present, but cloud attenuation or limited sunlight suppresses the fainter secondary bow."
@@ -1395,24 +1526,28 @@ def _upper_tangent_arc_reason(features: dict[str, float]) -> str:
 
 
 def _sun_pillar_reason(features: dict[str, float]) -> str:
-    if float(features.get("solar_elevation", math.nan)) < -6.0:
+    if float(features.get("solar_elevation", math.nan)) < PILLAR_MIN_ELEVATION:
         return "The sun is too far below the horizon for a strong sun pillar signal."
     if float(features.get("solar_elevation", math.nan)) > 14.0:
         return "The sun is too high for a strong sun pillar despite any ice support."
     if _sun_obscured(features):
         return "Near-horizon geometry is favorable, but cloud thickness reduces direct sunlight for a sun pillar."
+    if features.get("ice_crystals_surface", 0.0) > 0.0:
+        return "The nearby METAR reports suspended ice crystals with favorable near-horizon geometry."
     if float(features.get("wind_stability", 0.5)) < 0.45:
         return "Near-horizon geometry is favorable, but unstable upper-level flow weakens the sun-pillar signal."
     return "Near-horizon sun with ice-bearing thin cloud supports a sun pillar."
 
 
 def _lunar_pillar_reason(features: dict[str, float]) -> str:
-    if float(features.get("source_elevation", math.nan)) < -6.0:
+    if float(features.get("source_elevation", math.nan)) < PILLAR_MIN_ELEVATION:
         return "The moon is too far below the horizon for a strong lunar pillar signal."
     if float(features.get("source_elevation", math.nan)) > 14.0:
         return "The moon is too high for a strong lunar pillar despite any ice support."
     if _source_obscured(features):
         return "Near-horizon geometry is favorable, but cloud thickness or weak moonlight limits the lunar-pillar signal."
+    if features.get("ice_crystals_surface", 0.0) > 0.0:
+        return "The nearby METAR reports suspended ice crystals with favorable near-horizon geometry."
     if float(features.get("wind_stability", 0.5)) < 0.45:
         return "Near-horizon geometry is favorable, but unstable upper-level flow weakens the lunar-pillar signal."
     return "Near-horizon bright moon with ice-bearing thin cloud supports a lunar pillar."
@@ -1426,11 +1561,16 @@ def _crepuscular_rays_reason(features: dict[str, float]) -> str:
     return "Cloud structure is too uniform for a strong crepuscular-ray signal."
 
 
+def _rain_rate_for_reason(features):
+    rate = _numeric_or_nan(features.get("antisolar_precipitation"))
+    return rate if math.isfinite(rate) else _numeric_or_nan(features.get("precipitation"))
+
+
 def _rainbow_reason(features: dict[str, float]) -> str:
     elevation = float(features.get("source_elevation", features.get("solar_elevation", math.nan)))
     if not 0.0 <= elevation < 42.0:
         return "The light source is outside the above-horizon primary-rainbow elevation range (0 to 42 degrees)."
-    if float(features.get("precipitation", 0.0)) <= 0.1:
+    if _rain_rate_for_reason(features) <= 0.1:
         return "Rainbow potential is limited by weak precipitation."
     if _sun_obscured(features):
         return "Precipitation is present, but direct sunlight is too limited for a strong rainbow."
@@ -1440,7 +1580,7 @@ def _rainbow_reason(features: dict[str, float]) -> str:
 def _moonbow_reason(features: dict[str, float]) -> str:
     if not 0.0 <= float(features.get("source_elevation", math.nan)) < 42.0:
         return "The moon is outside the above-horizon primary-bow elevation range (0 to 42 degrees)."
-    if float(features.get("precipitation", 0.0)) <= 0.1:
+    if _rain_rate_for_reason(features) <= 0.1:
         return "Moonbow potential is limited by weak precipitation."
     if float(features.get("moon_phase", 0.0)) < 0.5 or float(features.get("sky_darkness", 0.0)) < 0.4:
         return "Precipitation is present, but the moon is not bright enough against the sky for a strong moonbow."
@@ -1454,7 +1594,9 @@ def _fogbow_reason(features: dict[str, float]) -> str:
         return "The sun is outside the above-horizon fogbow elevation range (0 to 42 degrees)."
     fog_signal = float(features.get("fog_presence", math.nan))
     if not math.isfinite(fog_signal) or fog_signal <= 0.0:
-        return "Fog or mist evidence is missing; low visibility alone does not identify water droplets."
+        if (_finite_feature(features, "antisolar_fog_contrast") or 0.0) > 0:
+            return "A fog bank opposite the sun may provide droplets for a fogbow."
+        return "Fog or mist evidence is missing. Low visibility alone does not identify water droplets."
     if float(features.get("precipitation", 0.0)) > 0.6:
         return "Fog or mist is present, but stronger precipitation suppresses fogbow conditions."
     if _sun_obscured(features):
@@ -1469,7 +1611,7 @@ def _lunar_corona_reason(features: dict[str, float]) -> str:
         return "There is no usable thin-cloud optical-depth evidence for a lunar corona."
     if _source_obscured(features):
         return "Thin cloud may be present, but the moon is too dim or obscured for a strong lunar corona."
-    if 0.1 <= cloud_optical_thickness <= 0.6 and 0.1 <= cloud_variability <= 0.6:
+    if 0.0 < cloud_optical_thickness <= 0.15 and 0.1 <= cloud_variability <= 0.6:
         return "Bright moonlight with thin fairly uniform cloud favors a lunar corona."
     return "Cloud thickness or uniformity is outside the narrow lunar-corona sweet spot."
 
@@ -1484,7 +1626,8 @@ def _thin_icy_cirrus_available(features: dict[str, float]) -> bool:
 def _sun_obscured(features: dict[str, float]) -> bool:
     return (
         float(features.get("sun_visible", 0.0)) <= 0.15
-        or float(features.get("cloud_optical_thickness", 0.0)) >= 0.7
+        or float(features.get("source_gap", 1.0)) <= 0.15
+        or float(features.get("source_transmission", 1.0)) <= 0.15
     )
 
 
@@ -1492,7 +1635,8 @@ def _source_obscured(features: dict[str, float]) -> bool:
     return (
         float(features.get("source_visible", features.get("sun_visible", 0.0))) <= 0.15
         or float(features.get("brightness_factor", 1.0)) <= 0.15
-        or float(features.get("cloud_optical_thickness", 0.0)) >= 0.7
+        or float(features.get("source_gap", 1.0)) <= 0.15
+        or float(features.get("source_transmission", 1.0)) <= 0.15
     )
 
 

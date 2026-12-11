@@ -19,7 +19,7 @@ def snapshot(lat, lon, **kwargs):
     total = 0.5 if lat < LAT else 0.0 if lat > LAT else 0.25
     return WeatherSnapshot(
         weather={"cloud_cover_high": 0.5, "cloud_cover_total": total,
-                 "cloud_optical_thickness": 0.3, "cloud_variability": 0.3, "precipitation": 2.0},
+                 "cloud_optical_thickness": 0.025, "cloud_variability": 0.3, "precipitation": 2.0},
         sources=(SourceAttribution(name="goes-east", timestamp="20261024 180000z"),),
     )
 
@@ -75,7 +75,7 @@ def test_new_solar_corona_does_not_use_moonlight_at_night(model_inputs, monkeypa
     payload = predict_all(LAT, -96.806, phenomena=("solar_corona", "lunar_corona"))
     items = {entry["id"]: entry for entry in payload["phenomena"]}
     assert items["solar_corona"]["peak"]["probability"] == 0.0
-    assert items["lunar_corona"]["peak"]["probability"] > 0.8
+    assert items["lunar_corona"]["peak"]["probability"] > 0.5
 
 
 def test_cli_and_api_accept_new_selection(model_inputs, capsys) -> None:

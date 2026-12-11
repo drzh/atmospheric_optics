@@ -13,20 +13,23 @@ import subprocess
 import tempfile
 import time
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
+from statistics import mean, median, multimode, pstdev
 from threading import Lock
 from typing import Iterable
 
 import requests
 
 from clouds.metar import parse_metar
-from clouds.constants import COVERAGE_FRACTION_BY_NAME
+from clouds.constants import COVERAGE_FRACTION_BY_NAME, FEET_TO_METERS
+from interfaces.parameters import normalize_time_offsets
 
 LOGGER = logging.getLogger(__name__)
 GOES_READ_LOCK = Lock()
+GOES_DOWNLOAD_LOCK = Lock()
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 NOMADS_GFS_URL = "https://nomads.ncep.noaa.gov/cgi-bin/filter_gfs_0p25.pl"
@@ -38,16 +41,26 @@ NETWORK_RETRIES = 2
 GRID_BUFFER_DEGREES = 0.125
 MAX_CYCLE_LOOKBACKS = 4
 MAX_OBS_STATIONS = 5
+METAR_MAX_AGE = timedelta(hours=2)
 METAR_HIGH_CLOUD_BASE_FEET = 18000.0
 GOES_PRODUCT_PREFIX = "ABI-L2-CCLC"
 GOES_CLOUD_DEPTH_PRODUCT_PREFIX = "ABI-L2-CODC"
-GOES_LOOKBACK_HOURS = 24
+GOES_MAX_SCAN_AGE = timedelta(minutes=45)
 FORECAST_CACHE_RETENTION_HOURS = 3
 OBSERVED_CACHE_RETENTION_HOURS = 3
 GOES_EAST_BUCKETS = ("noaa-goes19", "noaa-goes16")
 GOES_WEST_BUCKETS = ("noaa-goes18",)
-GOES_HIGH_CLOUD_VARIABLES = ("CF4", "CF5")
+# CCL flight levels are above mean sea level. Layer fractions are stored as percent.
+GOES_LOW_CLOUD_VARIABLES = ("CF1", "CF2")  # surface to 10,000 ft
+GOES_MID_CLOUD_VARIABLES = ("CF3",)        # 10,000 to 18,000 ft
+GOES_HIGH_CLOUD_VARIABLES = ("CF4", "CF5") # 18,000 ft to top of atmosphere
 GOES_CLOUD_DEPTH_VARIABLE = "COD"
+GOES_PRODUCT_FIELDS = {
+    "ABI-L2-ACTPC": ("Phase", "goes_phase_code", 0, 4, 1),
+    "ABI-L2-ACHAC": ("HT", "goes_cloud_top_m", 0, 25_000, None),
+    "ABI-L2-CPSC": ("CPS", "cloud_particle_size_um", 0, 200, 4),
+    "ABI-L2-AODC": ("AOD", "aerosol_optical_depth", 0, 5, None),
+}
 MISSING_VALUE = math.nan
 DEFAULT_DOWNLOAD_DIR = PROJECT_ROOT / "data_cache" / "noaa_gfs"
 DEFAULT_OBS_DOWNLOAD_DIR = PROJECT_ROOT / "data_cache" / "nws_observations"
@@ -66,6 +79,11 @@ UPPER_AIR_FIELD_KEYS = (
     "ice_200mb",
     "wind_shear_250",
     "vertical_velocity_variance",
+    "wind_spread_250",
+    "richardson_number",
+    "wind_u_low", "wind_v_low",
+    "wind_u_mid", "wind_v_mid",
+    "wind_u_high", "wind_v_high",
 )
 FORECAST_NEIGHBORHOOD_LIMIT = 9
 GFS_CLOUD_CONDENSATE_SCALE = 1.0e-4
@@ -79,6 +97,7 @@ WGRIB2_FALLBACKS = (
     "/usr/bin/wgrib2",
 )
 GOES_START_TIME_PATTERN = re.compile(r"_s(\d{4})(\d{3})(\d{2})(\d{2})(\d{2})\d_")
+GOES_CREATED_TIME_PATTERN = re.compile(r"_c(\d{4})(\d{3})(\d{2})(\d{2})(\d{2})\d\.nc$")
 METAR_REPORT_TIME_PATTERN = re.compile(r"\b(\d{2})(\d{2})(\d{2})Z\b")
 FORECAST_CACHE_ARTIFACT_PATTERN = re.compile(
     r"^gfs_(\d{8})_t(\d{2})z_f(\d{3})_lat[^_]+_lon[^.]+\.(?:grib2|csv)$"
@@ -125,6 +144,10 @@ class GoesObservation:
     timestamp: str = ""
     total_cloud_cover: float = MISSING_VALUE
     total_cloud_cover_grid: tuple[float, ...] = ()
+    cloud_optical_depth: float = MISSING_VALUE
+    cloud_cover_low: float = MISSING_VALUE
+    cloud_cover_mid: float = MISSING_VALUE
+    product_fields: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -171,7 +194,7 @@ def get_weather(
     - ``temp_250`` is converted to Celsius
     - ``humidity_250`` remains relative humidity percent
     - ``cloud_cover_high`` is normalized to a 0-1 fraction
-    - ``precipitation`` remains millimeters over the selected forecast step
+    - ``precipitation`` is a liquid rain rate in millimeters per hour or a METAR intensity proxy
     """
 
     return get_weather_snapshot(
@@ -198,20 +221,40 @@ def get_weather_snapshot(
     normalized_mode = _normalize_mode(mode)
 
     if normalized_mode == "forecast":
-        return _get_forecast_snapshot(
+        snapshot = _get_forecast_snapshot(
             lat,
             lon,
             keep_downloaded_files=keep_downloaded_files,
             download_dir=download_dir,
             at_time=at_time,
         )
-    return _get_observed_snapshot(
+        if os.getenv("ATMOSPHERIC_OPTICS_REGIONAL_WEATHER") == "1":
+            from weather_sources.regional import hrrr_snapshot
+
+            now = datetime.now(timezone.utc)
+            regional = hrrr_snapshot(lat, lon, _resolve_snapshot_time(at_time, default=now), now)
+            if regional is not None:
+                return WeatherSnapshot({**snapshot.weather, **regional.weather}, snapshot.sources + regional.sources)
+        return snapshot
+    snapshot = _get_observed_snapshot(
         lat,
         lon,
         keep_downloaded_files=keep_downloaded_files,
         download_dir=download_dir,
         at_time=at_time,
     )
+    if os.getenv("ATMOSPHERIC_OPTICS_REGIONAL_WEATHER") == "1":
+        from weather_sources.regional import mrms_rain
+
+        now = datetime.now(timezone.utc)
+        rain = mrms_rain(lat, lon, _resolve_snapshot_time(at_time, default=now))
+        if rain is not None:
+            rate, timestamp = rain
+            return WeatherSnapshot(
+                {**snapshot.weather, "precipitation": rate, "rain_phase_confirmed": float(rate > 0)},
+                snapshot.sources + (SourceAttribution("mrms", timestamp),),
+            )
+    return snapshot
 
 
 def _get_forecast_weather(
@@ -329,6 +372,8 @@ def _get_observed_snapshot(
 ) -> WeatherSnapshot:
     lat = round(lat, 4)
     lon = round(lon, 4)
+    reference = datetime.now(timezone.utc)
+    observation_time = min(reference, _resolve_snapshot_time(at_time, default=reference))
     resolved_download_dir = _resolve_download_dir(
         keep_downloaded_files=keep_downloaded_files,
         download_dir=download_dir,
@@ -353,13 +398,13 @@ def _get_observed_snapshot(
     metar_observation = MetarObservation(
         station_identifier="unknown",
         raw_record={},
-        precipitation=0.0,
+        precipitation=MISSING_VALUE,
         high_cloud_cover=MISSING_VALUE,
         timestamp="",
     )
     try:
         if stations_data:
-            station_feature, metar_observation = _select_best_metar_station(stations_data)
+            station_feature, metar_observation = _select_best_metar_station(stations_data, at_time=observation_time)
     except (WeatherDataUnavailable, requests.RequestException, ValueError) as exc:
         LOGGER.warning(
             "Unable to load METAR observations for lat=%s lon=%s: %s",
@@ -373,6 +418,7 @@ def _get_observed_snapshot(
             lat,
             lon,
             download_dir=resolved_download_dir,
+            at_time=observation_time,
         )
     except GOES_OBSERVATION_ERRORS as exc:
         LOGGER.warning(
@@ -503,7 +549,12 @@ def _compose_observed_weather(
         "precipitation": metar_observation.precipitation,
         "surface_visibility": metar_observation.surface_visibility,
         "fog_presence": metar_observation.fog_presence,
+        "fog_patchy": _extract_metar_patchy_fog(metar_observation.raw_record),
+        "ice_crystals_surface": _extract_metar_ice_crystals(metar_observation.raw_record),
         "cloud_optical_thickness": goes_observation.cloud_optical_thickness,
+        "cloud_optical_depth": goes_observation.cloud_optical_depth,
+        "cloud_cover_low": goes_observation.cloud_cover_low,
+        "cloud_cover_mid": goes_observation.cloud_cover_mid,
         "cloud_cover_grid": list(goes_observation.cloud_cover_grid),
         "metar_station": metar_observation.station_identifier,
         "metar_raw": metar_observation.raw_record,
@@ -513,6 +564,12 @@ def _compose_observed_weather(
         "goes_altitude_category": "high" if math.isfinite(goes_observation.high_cloud_cover) else "",
         "goes_cloud_cover_grid": list(goes_observation.cloud_cover_grid),
         "goes_cloud_optical_thickness": goes_observation.cloud_optical_thickness,
+        "goes_timestamp": goes_observation.timestamp,
+        "goes_cloud_cover_high": goes_observation.high_cloud_cover,
+        "goes_cloud_cover_low": goes_observation.cloud_cover_low,
+        "goes_cloud_cover_mid": goes_observation.cloud_cover_mid,
+        "goes_cloud_cover_total": goes_observation.total_cloud_cover,
+        **goes_observation.product_fields,
         "condensate_proxy": MISSING_VALUE,
         "ice_cloud_fraction": MISSING_VALUE,
         "ice_300mb": MISSING_VALUE,
@@ -522,12 +579,34 @@ def _compose_observed_weather(
         "vertical_velocity_variance": MISSING_VALUE,
     }
 
+    phase_code = weather.get("goes_phase_code")
+    cloud_top_m = _float_or_nan(weather.get("goes_cloud_top_m"))
+    phase = {1: "liquid", 2: "liquid", 3: "mixed", 4: "ice"}.get(phase_code)
+    if phase is not None:
+        weather["goes_cloud_phase"] = phase
+    if math.isfinite(cloud_top_m):
+        band = "low" if cloud_top_m < 3048 else "mid" if cloud_top_m < 5486.4 else "high"
+        estimate = weather.get(f"goes_cloud_cover_{band}", goes_observation.high_cloud_cover)
+        weather["goes_altitude_category"] = band
+        weather["goes_cloud_cover_kind"] = band
+        weather["goes_cloud_cover"] = estimate
+        if band != "high":
+            weather["goes_cloud_cover_grid"] = weather["total_cloud_cover_grid"]
+    if phase is not None and cloud_top_m >= METAR_HIGH_CLOUD_BASE_FEET * FEET_TO_METERS:
+        weather["ice_phase"] = {"liquid": 0.0, "mixed": 0.5, "ice": 1.0}[phase]
+
     if not math.isfinite(weather["cloud_cover_high"]):
         weather["cloud_cover_high"] = metar_observation.high_cloud_cover
     if not math.isfinite(weather["cloud_cover_total"]):
         weather["cloud_cover_total"] = _extract_metar_total_cloud_cover(metar_observation.raw_record)
 
+    for key, bounds in (("cloud_cover_low", (0, 10000)), ("cloud_cover_mid", (10000, METAR_HIGH_CLOUD_BASE_FEET))):
+        if not math.isfinite(weather[key]):
+            weather[key] = _metar_layer_cover(metar_observation.raw_record, *bounds)
     if forecast_fallback is not None:
+        for key in ("cloud_cover_low", "cloud_cover_mid"):
+            if not math.isfinite(weather[key]):
+                weather[key] = forecast_fallback.weather.get(key, MISSING_VALUE)
         if not math.isfinite(weather["cloud_cover_total"]):
             weather["cloud_cover_total"] = forecast_fallback.weather.get("cloud_cover_total", MISSING_VALUE)
         if not _has_cloud_cover_grid(weather["total_cloud_cover_grid"]):
@@ -543,7 +622,7 @@ def _compose_observed_weather(
             )
         if not _has_cloud_cover_grid(weather["cloud_cover_grid"]):
             weather["cloud_cover_grid"] = forecast_fallback.weather.get("cloud_cover_grid", [])
-        for key in UPPER_AIR_FIELD_KEYS:
+        for key in (*UPPER_AIR_FIELD_KEYS, "surface_height_m"):
             weather[key] = forecast_fallback.weather.get(key, MISSING_VALUE)
 
     return weather
@@ -556,7 +635,12 @@ def _collect_observed_sources(
 ) -> tuple[SourceAttribution, ...]:
     sources: list[SourceAttribution] = []
 
-    if any(math.isfinite(value) for value in (goes_observation.high_cloud_cover, goes_observation.total_cloud_cover, goes_observation.cloud_optical_thickness)):
+    goes_values = (
+        goes_observation.high_cloud_cover, goes_observation.total_cloud_cover,
+        goes_observation.cloud_cover_low, goes_observation.cloud_cover_mid,
+        goes_observation.cloud_optical_thickness, *goes_observation.product_fields.values(),
+    )
+    if any(math.isfinite(value) for value in goes_values):
         sources.append(
             SourceAttribution(
                 name=_goes_source_label(goes_observation.bucket),
@@ -613,17 +697,19 @@ def _format_compact_utc_timestamp(at_time: datetime, include_seconds: bool) -> s
     return normalized_time.strftime("%Y%m%d %H%Mz")
 
 
-def _extract_goes_timestamp(key: str) -> str:
-    match = GOES_START_TIME_PATTERN.search(key)
-    if not match:
-        return ""
+def _goes_key_datetime(key: str, pattern: re.Pattern[str]) -> datetime | None:
+    match = pattern.search(key)
+    if match is None:
+        return None
+    try:
+        return datetime.strptime("".join(match.groups()), "%Y%j%H%M%S").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
 
-    year, julian_day, hour, minute, second = match.groups()
-    goes_time = datetime.strptime(
-        f"{year}{julian_day}{hour}{minute}{second}",
-        "%Y%j%H%M%S",
-    ).replace(tzinfo=timezone.utc)
-    return _format_compact_utc_timestamp(goes_time, include_seconds=True)
+
+def _extract_goes_timestamp(key: str) -> str:
+    scan_time = _goes_key_datetime(key, GOES_START_TIME_PATTERN)
+    return _format_compact_utc_timestamp(scan_time, include_seconds=True) if scan_time else ""
 
 
 def _extract_metar_timestamp(record: dict[str, object]) -> str:
@@ -772,14 +858,22 @@ def _build_nomads_params(request_info: GfsRequest, lat: float, lon: float) -> di
         "lev_200_mb": "on",
         "lev_250_mb": "on",
         "lev_300_mb": "on",
+        "lev_600_mb": "on",
+        "lev_850_mb": "on",
         "lev_high_cloud_layer": "on",
+        "lev_low_cloud_layer": "on",
+        "lev_middle_cloud_layer": "on",
         "lev_entire_atmosphere": "on",
         "lev_surface": "on",
         "var_TMP": "on",
+        "var_HGT": "on",
         "var_RH": "on",
         "var_HCDC": "on",
         "var_TCDC": "on",
-        "var_APCP": "on",
+        "var_PRATE": "on",
+        "var_CRAIN": "on",
+        "var_LCDC": "on",
+        "var_MCDC": "on",
         "var_UGRD": "on",
         "var_VGRD": "on",
         "var_VVEL": "on",
@@ -834,7 +928,11 @@ def _convert_grib_to_records(
         grib_path.write_bytes(content)
 
         completed = subprocess.run(
-            [wgrib2_path, str(grib_path), "-csv", str(csv_path)],
+            [
+                wgrib2_path, str(grib_path),
+                "-not", r":(PRATE|CRAIN):surface:[^:]* (ave|acc)( [^:]*)?:",
+                "-csv", str(csv_path),
+            ],
             capture_output=True,
             text=True,
             check=False,
@@ -962,7 +1060,7 @@ def cleanup_cached_artifacts(
     keep_downloaded_files: bool,
     download_dir: str | Path | None,
     prediction_time: datetime,
-    time_window_hours: Iterable[int] | None,
+    time_window_hours: Iterable[int | float] | None,
 ) -> None:
     """Remove cached artifacts that fall outside the active forecast or observed window."""
 
@@ -994,7 +1092,7 @@ def cleanup_cached_artifacts(
                 resolved_download_dir,
                 lat=lat,
                 lon=lon,
-                reference_time=datetime.now(timezone.utc),
+                reference_time=min(datetime.now(timezone.utc), prediction_time),
                 time_window_hours=time_window_hours,
             )
     except OSError as exc:
@@ -1012,7 +1110,7 @@ def _cleanup_forecast_cache(
     lat: float,
     lon: float,
     prediction_time: datetime,
-    time_window_hours: Iterable[int] | None,
+    time_window_hours: Iterable[int | float] | None,
 ) -> None:
     coord_fragment = f"lat{_coord_token(lat)}_lon{_coord_token(lon)}"
     keep_times = {
@@ -1039,7 +1137,7 @@ def _cleanup_observed_cache(
     lat: float,
     lon: float,
     reference_time: datetime,
-    time_window_hours: Iterable[int] | None,
+    time_window_hours: Iterable[int | float] | None,
 ) -> None:
     coord_fragment = f"lat{_coord_token(lat)}_lon{_coord_token(lon)}"
     retention_hours = max(
@@ -1049,7 +1147,8 @@ def _cleanup_observed_cache(
             max_hours=OBSERVED_CACHE_RETENTION_HOURS,
         )
     )
-    stale_before = reference_time.astimezone(timezone.utc) - timedelta(hours=retention_hours)
+    retention = max(timedelta(hours=retention_hours), GOES_MAX_SCAN_AGE)
+    stale_before = reference_time.astimezone(timezone.utc) - retention
 
     for path in download_dir.iterdir():
         if not path.is_file():
@@ -1068,24 +1167,12 @@ def _cleanup_observed_cache(
 
 
 def _normalize_cache_hours(
-    hours: Iterable[int] | None,
+    hours: Iterable[int | float] | None,
     *,
     default_hours: tuple[int, ...],
     max_hours: int,
-) -> tuple[int, ...]:
-    if hours is None:
-        return default_hours
-
-    normalized_hours = {0}
-    for value in hours:
-        try:
-            hour = int(value)
-        except (TypeError, ValueError):
-            continue
-        if hour < 0 or hour > max_hours:
-            continue
-        normalized_hours.add(hour)
-    return tuple(sorted(normalized_hours))
+) -> tuple[int | float, ...]:
+    return normalize_time_offsets(hours, default_hours, max_hours)
 
 
 def _forecast_cache_valid_time(filename: str) -> datetime | None:
@@ -1143,6 +1230,8 @@ def _request_nws_json(url: str) -> dict[str, object]:
 
 def _select_best_metar_station(
     stations_data: dict[str, object],
+    *,
+    at_time: datetime | None = None,
 ) -> tuple[dict[str, object], MetarObservation]:
     features = stations_data.get("features")
     if not isinstance(features, list) or not features:
@@ -1162,11 +1251,19 @@ def _select_best_metar_station(
         if not station_identifier:
             continue
 
-        metar_records = _request_awc_metar_records(station_identifier)
-        if not metar_records:
+        if at_time is None:
+            metar_records = _request_awc_metar_records(station_identifier)
+        else:
+            metar_records = _request_awc_metar_records(station_identifier, at_time.replace(microsecond=0))
+        candidates = [_build_metar_observation(station_identifier, record) for record in metar_records]
+        if at_time is not None:
+            earliest = _format_compact_utc_timestamp(at_time - METAR_MAX_AGE, include_seconds=False)
+            latest = _format_compact_utc_timestamp(at_time, include_seconds=False)
+            candidates = [candidate for candidate in candidates if earliest <= candidate.timestamp <= latest]
+        if not candidates:
             continue
 
-        metar_observation = _build_metar_observation(station_identifier, metar_records[0])
+        metar_observation = max(candidates, key=lambda candidate: candidate.timestamp)
         score = _score_metar_record(metar_observation.raw_record)
         if best_choice is None or score > best_choice[0]:
             best_choice = (score, feature, metar_observation)
@@ -1179,10 +1276,21 @@ def _select_best_metar_station(
     return best_choice[1], best_choice[2]
 
 
-def _request_awc_metar_records(station_identifier: str) -> list[dict[str, object]]:
+def _request_awc_metar_records(station_identifier: str, at_time: datetime | None = None) -> list[dict[str, object]]:
+    return _request_awc_records_cached(station_identifier, at_time or datetime.now(timezone.utc).replace(microsecond=0))
+
+
+@lru_cache(maxsize=256)
+def _request_awc_records_cached(station_identifier: str, at_time: datetime) -> list[dict[str, object]]:
     headers = {
         "Accept": "application/json",
         "User-Agent": NWS_USER_AGENT,
+    }
+    params = {
+        "ids": station_identifier,
+        "format": "json",
+        "date": at_time.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "hours": "2",
     }
     last_error: Exception | None = None
 
@@ -1190,7 +1298,7 @@ def _request_awc_metar_records(station_identifier: str) -> list[dict[str, object
         try:
             response = requests.get(
                 AWC_METAR_URL,
-                params={"ids": station_identifier, "format": "json"},
+                params=params,
                 headers=headers,
                 timeout=REQUEST_TIMEOUT_SECONDS,
             )
@@ -1265,8 +1373,26 @@ def _extract_metar_high_cloud_cover(record: dict[str, object]) -> float:
 def _extract_metar_precipitation(record: dict[str, object]) -> float:
     if not record.get("rawOb") and not record.get("wxString"):
         return MISSING_VALUE
-    codes = parse_metar(record).weather_codes
-    return 1.0 if any(code in {"RA", "DZ"} for code in codes) else 0.0
+    # Rain-equivalent intensity proxy (mm/h), not a measured rate. Exclude remarks.
+    text = (str(record.get("rawOb") or "").split(" RMK", 1)[0] + " " + str(record.get("wxString") or "")).upper()
+    values = []
+    for token in text.split():
+        if token == "VCSH":
+            values.append(0.5)  # vicinity, direction unknown
+        elif re.fullmatch(r"[+-]?(?:VC|SH|TS|FZ)?(?:RA|DZ)(?:RA|DZ|SN|PL|GR|GS)*", token):
+            values.append((0.2 if "DZ" in token and "RA" not in token else 1.0) * (0.3 if token.startswith("-") else 3.0 if token.startswith("+") else 1.0))
+    return max(values, default=0.0)
+
+
+def _metar_layer_cover(record: dict[str, object], minimum: float, maximum: float) -> float:
+    values = [
+        COVERAGE_FRACTION_BY_NAME[layer.coverage]
+        for layer in parse_metar(record).layers
+        if layer.base_m is not None and minimum * FEET_TO_METERS <= layer.base_m < maximum * FEET_TO_METERS
+    ]
+    if values:
+        return max(values)
+    return 0.0 if _extract_metar_total_cloud_cover(record) == 0.0 else MISSING_VALUE
 
 
 def _extract_metar_total_cloud_cover(record: dict[str, object]) -> float:
@@ -1349,12 +1475,29 @@ def _extract_metar_fog_presence(record: dict[str, object]) -> float:
     return 0.0
 
 
+def _extract_metar_ice_crystals(record: dict[str, object]) -> float:
+    if not record.get("rawOb") and not record.get("wxString"):
+        return MISSING_VALUE
+    return float("IC" in parse_metar(record).weather_codes)
+
+
+def _extract_metar_patchy_fog(record: dict[str, object]) -> float:
+    if not record.get("rawOb") and not record.get("wxString"):
+        return MISSING_VALUE
+    report = str(record.get("rawOb") or "").upper().split(" RMK", 1)[0]
+    weather = str(record.get("wxString") or "").upper()
+    return float(bool({"BCFG", "PRFG", "MIFG", "VCFG"} & set((report + " " + weather).split())))
+
+
 def _get_goes_observation(
     lat: float,
     lon: float,
     download_dir: Path | None = None,
+    *,
+    at_time: datetime | None = None,
 ) -> GoesObservation:
-    now = datetime.now(timezone.utc)
+    reference = datetime.now(timezone.utc)
+    now = min(reference, _resolve_snapshot_time(at_time, default=reference))
     temporary_download_dir: tempfile.TemporaryDirectory[str] | None = None
     effective_download_dir = download_dir
     if effective_download_dir is None:
@@ -1364,33 +1507,50 @@ def _get_goes_observation(
     try:
         bucket, key = _find_latest_goes_object(now, lon)
         downloaded_path = _download_goes_object(bucket, key, effective_download_dir)
-        high_cloud_cover, cloud_cover_grid = _extract_goes_cloud_cover_sample(downloaded_path, lat, lon)
-        total_cloud_cover, total_cloud_cover_grid = MISSING_VALUE, ()
-        try:
-            total_cloud_cover, total_cloud_cover_grid = _extract_goes_total_cloud_cover_sample(downloaded_path, lat, lon)
-        except (WeatherDataUnavailable, OSError, ValueError) as exc:
-            LOGGER.debug("Unable to load GOES total cloud fraction: %s", exc)
-        cloud_optical_thickness = MISSING_VALUE
-        try:
-            cod_bucket, cod_key = _find_latest_goes_object(
-                now,
-                lon,
-                product_prefix=GOES_CLOUD_DEPTH_PRODUCT_PREFIX,
-            )
-            cod_path = _download_goes_object(cod_bucket, cod_key, effective_download_dir)
-            cloud_optical_thickness = _extract_goes_cloud_optical_thickness(cod_path, lat, lon)
-        except (WeatherDataUnavailable, requests.RequestException, ValueError) as exc:
-            LOGGER.debug("Unable to load GOES cloud optical depth for lat=%s lon=%s: %s", lat, lon, exc)
+        covers = _extract_goes_cloud_layers(downloaded_path, lat, lon)
+        product_fields: dict[str, float] = {}
+        raw_cod = MISSING_VALUE
+        product_specs = {
+            GOES_CLOUD_DEPTH_PRODUCT_PREFIX: (GOES_CLOUD_DEPTH_VARIABLE, "cloud_optical_depth", 0, 160, 4),
+            **GOES_PRODUCT_FIELDS,
+        }
+        for prefix, (variable, field_name, minimum, maximum, bad_bits) in product_specs.items():
+            try:
+                product_key = _matching_goes_product(bucket, key, prefix, now)
+                if product_key is None:
+                    continue
+                path = _download_goes_object(bucket, product_key, effective_download_dir)
+                values = _extract_goes_product_grid(path, lat, lon, variable, minimum, maximum, bad_bits)
+                if not values:
+                    continue
+                if prefix == GOES_CLOUD_DEPTH_PRODUCT_PREFIX:
+                    raw_cod = median(values)
+                elif variable == "Phase":
+                    # An integer phase code is categorical. Ties mean phase is ambiguous.
+                    modes = multimode(values)
+                    if len(modes) == 1:
+                        product_fields[field_name] = modes[0]
+                else:
+                    product_fields[field_name] = median(values)
+                    if variable == "CPS" and len(values) > 1 and product_fields[field_name] > 0:
+                        product_fields["cloud_particle_size_cv"] = pstdev(values) / product_fields[field_name]
+            except GOES_OBSERVATION_ERRORS as exc:
+                LOGGER.debug("Unable to load %s for lat=%s lon=%s: %s", prefix, lat, lon, exc)
+
         return GoesObservation(
             bucket=bucket,
             key=key,
-            high_cloud_cover=high_cloud_cover,
-            cloud_cover_grid=cloud_cover_grid,
-            cloud_optical_thickness=cloud_optical_thickness,
+            high_cloud_cover=max(covers["high"], default=MISSING_VALUE),
+            cloud_cover_grid=covers["high"],
+            cloud_optical_thickness=_normalize_cloud_optical_depth(raw_cod),
             downloaded_path=downloaded_path if download_dir is not None else None,
             timestamp=_extract_goes_timestamp(key),
-            total_cloud_cover=total_cloud_cover,
-            total_cloud_cover_grid=total_cloud_cover_grid,
+            total_cloud_cover=mean(covers["total"]) if covers["total"] else MISSING_VALUE,
+            total_cloud_cover_grid=covers["total"],
+            cloud_optical_depth=raw_cod,
+            cloud_cover_low=mean(covers["low"]) if covers["low"] else MISSING_VALUE,
+            cloud_cover_mid=mean(covers["mid"]) if covers["mid"] else MISSING_VALUE,
+            product_fields=product_fields,
         )
     finally:
         if temporary_download_dir is not None:
@@ -1403,12 +1563,18 @@ def _find_latest_goes_object(
     product_prefix: str = GOES_PRODUCT_PREFIX,
 ) -> tuple[str, str]:
     for bucket in _preferred_goes_buckets(lon):
-        for lookback in range(GOES_LOOKBACK_HOURS + 1):
-            target_time = now - timedelta(hours=lookback)
+        for target_time in (now, now - timedelta(hours=1)):
             prefix = f"{product_prefix}/{target_time:%Y/%j/%H}/"
-            keys = _list_s3_keys(bucket, prefix)
-            if keys:
-                return bucket, keys[-1]
+            try:
+                keys = _list_s3_keys(bucket, prefix)
+            except (requests.RequestException, WeatherDataUnavailable) as exc:
+                LOGGER.debug("GOES listings unavailable for %s: %s", bucket, exc)
+                break
+            for key in reversed(keys):
+                scan = _goes_key_datetime(key, GOES_START_TIME_PATTERN)
+                created = _goes_key_datetime(key, GOES_CREATED_TIME_PATTERN)
+                if scan is not None and now - GOES_MAX_SCAN_AGE <= scan <= now and (created is None or created <= now):
+                    return bucket, key
 
     raise WeatherDataUnavailable("Unable to find a recent GOES cloud-layer product.")
 
@@ -1419,8 +1585,12 @@ def _preferred_goes_buckets(lon: float) -> tuple[str, ...]:
     return GOES_WEST_BUCKETS + GOES_EAST_BUCKETS
 
 
-@lru_cache(maxsize=512)
 def _list_s3_keys(bucket: str, prefix: str) -> tuple[str, ...]:
+    return _list_s3_keys_cached(bucket, prefix, int(time.time()) // 120)
+
+
+@lru_cache(maxsize=512)
+def _list_s3_keys_cached(bucket: str, prefix: str, refresh_interval: int) -> tuple[str, ...]:
     url = f"https://{bucket}.s3.amazonaws.com/"
     params = {
         "list-type": "2",
@@ -1431,7 +1601,10 @@ def _list_s3_keys(bucket: str, prefix: str) -> tuple[str, ...]:
     response.raise_for_status()
 
     namespace = {"s3": "http://s3.amazonaws.com/doc/2006-03-01/"}
-    root = ET.fromstring(response.text)
+    try:
+        root = ET.fromstring(response.text)
+    except ET.ParseError as exc:
+        raise WeatherDataUnavailable("Unable to parse the public weather archive listing.") from exc
     keys = tuple(
         element.text
         for element in root.findall("s3:Contents/s3:Key", namespace)
@@ -1440,19 +1613,91 @@ def _list_s3_keys(bucket: str, prefix: str) -> tuple[str, ...]:
     return keys
 
 
+def _matching_goes_product(bucket: str, cloud_layer_key: str, product: str, at_time: datetime) -> str | None:
+    parts = cloud_layer_key.split("/")
+    scan = GOES_START_TIME_PATTERN.search(cloud_layer_key)
+    if len(parts) != 5 or scan is None:
+        return None
+    prefix = "/".join((product, *parts[1:-1])) + "/"
+    for key in reversed(_list_s3_keys(bucket, prefix)):
+        if scan.group(0) in key:
+            created = _goes_key_datetime(key, GOES_CREATED_TIME_PATTERN)
+            if created is None or created <= at_time:
+                return key
+    return None
+
+
+@lru_cache(maxsize=12)
+def _download_goes_bytes(bucket: str, key: str) -> bytes:
+    url = f"https://{bucket}.s3.amazonaws.com/{key}"
+    response = requests.get(url, timeout=60)
+    response.raise_for_status()
+    return response.content
+
+
 def _download_goes_object(bucket: str, key: str, download_dir: Path | None) -> Path:
     target_dir = download_dir or Path(tempfile.mkdtemp(prefix="goes-ccl-"))
     target_dir.mkdir(parents=True, exist_ok=True)
     target_path = target_dir / Path(key).name
-
-    if target_path.exists():
-        return target_path
-
-    url = f"https://{bucket}.s3.amazonaws.com/{key}"
-    response = requests.get(url, timeout=60)
-    response.raise_for_status()
-    target_path.write_bytes(response.content)
+    if not target_path.exists():
+        with GOES_DOWNLOAD_LOCK:
+            if not target_path.exists():
+                with tempfile.NamedTemporaryFile(dir=target_dir) as temporary:
+                    temporary.write(_download_goes_bytes(bucket, key))
+                    temporary.flush()
+                    try:
+                        os.link(temporary.name, target_path)
+                    except FileExistsError:
+                        pass
     return target_path
+
+
+def _goes_dependencies():
+    try:
+        import numpy as np
+        from netCDF4 import Dataset
+        from pyproj import Proj
+    except ImportError as exc:  # pragma: no cover - environment-dependent
+        raise WeatherDataUnavailable("GOES dependencies are not installed.") from exc
+    return np, Dataset, Proj
+
+
+def _goes_grid(dataset, variable_name, window, np, *, bad_bits=None):
+    variable = dataset.variables.get(variable_name)
+    if variable is None:
+        return None
+    values = np.ma.asarray(variable[window], dtype=float).filled(np.nan)
+    quality = dataset.variables.get("DQF")
+    if quality is not None:
+        flags = np.ma.asarray(quality[window], dtype=np.int64).filled(-1)
+        good = flags == 0 if bad_bits is None else (flags >= 0) & ((flags & bad_bits) == 0)
+        values = np.where(good, values, np.nan)
+    return values
+
+
+def _extract_goes_cloud_layers(goes_path: Path, lat: float, lon: float) -> dict[str, tuple[float, ...]]:
+    np, Dataset, Proj = _goes_dependencies()
+    with GOES_READ_LOCK, Dataset(goes_path) as dataset:
+        window = _resolve_goes_window(dataset, lat, lon, np=np, Proj=Proj)
+        covers = {}
+        for layer, variables in (
+            ("low", GOES_LOW_CLOUD_VARIABLES),
+            ("mid", GOES_MID_CLOUD_VARIABLES),
+            ("high", GOES_HIGH_CLOUD_VARIABLES),
+            ("total", ("TCF",)),
+        ):
+            grids = []
+            for name in variables:
+                grid = _goes_grid(dataset, name, window, np)
+                if grid is not None:
+                    if layer != "total":
+                        grid = grid / 100.0
+                    grids.append(np.where((0 <= grid) & (grid <= 1), grid, np.nan))
+            # Layer overlap is unavailable. The larger fraction is a lower bound
+            # on the combined cover of the layers in the band.
+            combined = np.fmax.reduce(grids) if grids else np.array([])
+            covers[layer] = tuple(float(value) for value in combined[np.isfinite(combined)])
+    return covers
 
 
 def _extract_goes_high_cloud_cover(goes_path: Path, lat: float, lon: float) -> float:
@@ -1460,101 +1705,29 @@ def _extract_goes_high_cloud_cover(goes_path: Path, lat: float, lon: float) -> f
 
 
 def _extract_goes_cloud_cover_sample(goes_path: Path, lat: float, lon: float) -> tuple[float, tuple[float, ...]]:
-    try:
-        from netCDF4 import Dataset
-        import numpy as np
-        from pyproj import Proj
-    except ImportError as exc:  # pragma: no cover - environment-dependent
-        raise WeatherDataUnavailable("GOES dependencies are not installed.") from exc
-
-    with GOES_READ_LOCK, Dataset(goes_path) as dataset:
-        y_slice, x_slice = _resolve_goes_window(dataset, lat, lon, np=np, Proj=Proj)
-
-        layer_grids: list[object] = []
-        for variable_name in GOES_HIGH_CLOUD_VARIABLES:
-            if variable_name not in dataset.variables:
-                continue
-            layer_value = dataset.variables[variable_name][
-                y_slice,
-                x_slice,
-            ]
-            if hasattr(layer_value, "filled"):
-                layer_value = layer_value.filled(np.nan)
-            layer_grids.append(np.array(layer_value, dtype=float) / 100.0)
-
-        if layer_grids:
-            stacked_grid = np.stack(layer_grids, axis=0)
-            finite_mask = np.isfinite(stacked_grid)
-            stacked_grid = np.where(finite_mask, stacked_grid, np.nan)
-            grid = np.nanmax(stacked_grid, axis=0)
-            finite_values = grid[np.isfinite(grid)]
-            if finite_values.size:
-                return float(finite_values.max()), tuple(float(value) for value in grid.flatten() if math.isfinite(float(value)))
-
-        total_cloud_fraction = dataset.variables.get("TCF")
-        if total_cloud_fraction is not None:
-            fallback_value = total_cloud_fraction[y_slice, x_slice]
-            if hasattr(fallback_value, "filled"):
-                fallback_value = fallback_value.filled(np.nan)
-            fallback_array = np.array(fallback_value, dtype=float)
-            finite_values = fallback_array[np.isfinite(fallback_array)]
-            if finite_values.size:
-                return (
-                    float(finite_values.max()),
-                    tuple(float(value) for value in fallback_array.flatten() if math.isfinite(float(value))),
-                )
-
-    return MISSING_VALUE, ()
+    values = _extract_goes_cloud_layers(goes_path, lat, lon)["high"]
+    return max(values, default=MISSING_VALUE), values
 
 
 def _extract_goes_total_cloud_cover_sample(goes_path: Path, lat: float, lon: float) -> tuple[float, tuple[float, ...]]:
-    try:
-        from netCDF4 import Dataset
-        import numpy as np
-        from pyproj import Proj
-    except ImportError as exc:  # pragma: no cover - optional dependencies
-        raise WeatherDataUnavailable("GOES dependencies are not installed.") from exc
+    values = _extract_goes_cloud_layers(goes_path, lat, lon)["total"]
+    return (mean(values) if values else MISSING_VALUE), values
+
+
+def _extract_goes_product_grid(goes_path, lat, lon, variable_name, minimum, maximum, bad_bits):
+    np, Dataset, Proj = _goes_dependencies()
     with GOES_READ_LOCK, Dataset(goes_path) as dataset:
-        variable = dataset.variables.get("TCF")
-        if variable is None:
-            return MISSING_VALUE, ()
-        y_slice, x_slice = _resolve_goes_window(dataset, lat, lon, np=np, Proj=Proj)
-        values = variable[y_slice, x_slice]
-        if hasattr(values, "filled"):
-            values = values.filled(np.nan)
-        # netCDF auto-scaling returns TCF as a fraction, unlike the percentage CF1-CF5 layers.
-        grid = np.array(values, dtype=float)
-        valid = grid[np.isfinite(grid) & (grid >= 0.0) & (grid <= 1.0)]
-        if valid.size:
-            return float(valid.mean()), tuple(float(value) for value in valid.flatten())
-    return MISSING_VALUE, ()
+        window = _resolve_goes_window(dataset, lat, lon, np=np, Proj=Proj)
+        grid = _goes_grid(dataset, variable_name, window, np, bad_bits=bad_bits)
+        if grid is None:
+            return ()
+        return tuple(float(value) for value in grid[np.isfinite(grid) & (grid >= minimum) & (grid <= maximum)])
 
 
-def _extract_goes_cloud_optical_thickness(goes_path: Path, lat: float, lon: float) -> float:
-    try:
-        from netCDF4 import Dataset
-        import numpy as np
-        from pyproj import Proj
-    except ImportError as exc:  # pragma: no cover - environment-dependent
-        raise WeatherDataUnavailable("GOES dependencies are not installed.") from exc
-
-    with GOES_READ_LOCK, Dataset(goes_path) as dataset:
-        variable = dataset.variables.get(GOES_CLOUD_DEPTH_VARIABLE)
-        if variable is None:
-            return MISSING_VALUE
-
-        y_slice, x_slice = _resolve_goes_window(dataset, lat, lon, np=np, Proj=Proj)
-        cloud_optical_depth = variable[y_slice, x_slice]
-        if hasattr(cloud_optical_depth, "filled"):
-            cloud_optical_depth = cloud_optical_depth.filled(np.nan)
-        cloud_optical_depth_array = np.array(cloud_optical_depth, dtype=float)
-        finite_values = cloud_optical_depth_array[
-            np.isfinite(cloud_optical_depth_array) & (cloud_optical_depth_array >= 0.0)
-        ]
-        if finite_values.size:
-            return _normalize_cloud_optical_depth(float(np.nanmedian(finite_values)))
-
-    return MISSING_VALUE
+def _extract_goes_cloud_optical_thickness(goes_path: Path, lat: float, lon: float, *, raw: bool = False) -> float:
+    values = _extract_goes_product_grid(goes_path, lat, lon, GOES_CLOUD_DEPTH_VARIABLE, 0, 160, 4)
+    optical_depth = median(values) if values else MISSING_VALUE
+    return optical_depth if raw else _normalize_cloud_optical_depth(optical_depth)
 
 
 def _resolve_goes_window(dataset, lat: float, lon: float, *, np, Proj):
@@ -1654,16 +1827,29 @@ def _extract_weather_payload(records: Iterable[GribRecord], lat: float, lon: flo
     records = list(records)
     selectors = {
         "temp_250": ("TMP", {"250 mb"}, _kelvin_to_celsius),
+        "surface_height_m": ("HGT", {"surface"}, float),
         "humidity_250": ("RH", {"250 mb"}, float),
         "cloud_cover_high": ("HCDC", {"high cloud layer"}, _percent_to_fraction),
         "cloud_cover_total": ("TCDC", {"entire atmosphere", "entire atmosphere (considered as a single layer)"}, _percent_to_fraction),
-        "precipitation": ("APCP", {"surface"}, float),
+        "cloud_cover_low": ("LCDC", {"low cloud layer"}, _percent_to_fraction),
+        "cloud_cover_mid": ("MCDC", {"middle cloud layer"}, _percent_to_fraction),
+        "precipitation": ("PRATE", {"surface"}, lambda value: max(0.0, value) * 3600.0),
     }
 
     weather: dict[str, object] = {}
     for key, (variable, levels, converter) in selectors.items():
         record = _find_nearest_record(records, lat, lon, variable, levels)
         weather[key] = converter(record.value) if record else MISSING_VALUE
+
+    for layer, pressure in (("low", 850), ("mid", 600), ("high", 250)):
+        level = {f"{pressure} mb"}
+        weather[f"wind_u_{layer}"] = _extract_nearest_value(records, lat, lon, "UGRD", level)
+        weather[f"wind_v_{layer}"] = _extract_nearest_value(records, lat, lon, "VGRD", level)
+
+    rain_flag = _extract_nearest_value(records, lat, lon, "CRAIN", {"surface"})
+    weather["rain_phase_confirmed"] = rain_flag
+    if math.isfinite(rain_flag) and rain_flag <= 0 and math.isfinite(weather["precipitation"]):
+        weather["precipitation"] = 0.0
 
     cloud_cover_grid = _extract_neighborhood_values(
         records,
@@ -1698,6 +1884,8 @@ def _extract_weather_payload(records: Iterable[GribRecord], lat: float, lon: flo
         _extract_neighborhood_values(records, lat, lon, "UGRD", {"250 mb"}),
         _extract_neighborhood_values(records, lat, lon, "VGRD", {"250 mb"}),
     )
+    weather["wind_spread_250"] = weather["wind_shear_250"]
+    weather["richardson_number"] = _bulk_richardson(records, lat, lon)
     weather["vertical_velocity_variance"] = _estimate_vertical_velocity_variance(
         _extract_neighborhood_values(records, lat, lon, "VVEL", {"250 mb"}),
     )
@@ -1806,7 +1994,7 @@ def _estimate_gfs_cloud_optical_thickness(
         condensate += max(0.0, ice_mixing_ratio)
     if math.isfinite(cloud_water_mixing_ratio):
         condensate += max(0.0, cloud_water_mixing_ratio)
-    if condensate <= 0.0:
+    if not math.isfinite(ice_mixing_ratio) and not math.isfinite(cloud_water_mixing_ratio):
         return MISSING_VALUE
     return _clamp_unit_interval(1.0 - math.exp(-(condensate / GFS_CLOUD_CONDENSATE_SCALE)))
 
@@ -1829,7 +2017,7 @@ def _estimate_ice_cloud_fraction(
 
 
 def _estimate_ice_presence_signal(ice_mixing_ratio: float) -> float:
-    if not math.isfinite(ice_mixing_ratio) or ice_mixing_ratio <= 0.0:
+    if not math.isfinite(ice_mixing_ratio) or ice_mixing_ratio < 0.0:
         return MISSING_VALUE
     return _clamp_unit_interval(1.0 - math.exp(-(ice_mixing_ratio / GFS_ICE_MIXING_RATIO_SCALE)))
 
@@ -1882,3 +2070,15 @@ def _clamp_unit_interval(value: float) -> float:
 
 def _missing_weather_payload() -> dict[str, float]:
     return {key: MISSING_VALUE for key in WEATHER_KEYS}
+
+
+def _bulk_richardson(records, lat, lon):
+    """Dry bulk Ri, 300 to 200 hPa (dimensionless); missing if fields absent."""
+    t0, t1 = [_extract_nearest_value(records, lat, lon, "TMP", {level}) for level in ("300 mb", "200 mb")]
+    u0, u1 = [_extract_nearest_value(records, lat, lon, "UGRD", {level}) for level in ("300 mb", "200 mb")]
+    v0, v1 = [_extract_nearest_value(records, lat, lon, "VGRD", {level}) for level in ("300 mb", "200 mb")]
+    if not all(math.isfinite(v) for v in (t0,t1,u0,u1,v0,v1)) or min(t0,t1) <= 0:
+        return MISSING_VALUE
+    dz = 287.05 * (t0+t1)/2 / 9.80665 * math.log(300/200)
+    theta0, theta1 = t0*(1000/300)**0.286, t1*(1000/200)**0.286
+    return 9.80665 * dz * (theta1-theta0) / ((theta0+theta1)/2 * max(0.01, (u1-u0)**2+(v1-v0)**2))

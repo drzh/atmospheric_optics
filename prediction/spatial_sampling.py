@@ -368,3 +368,24 @@ def _clamp_unit_interval(value: float) -> float:
     if not math.isfinite(value):
         return 0.0
     return max(0.0, min(1.0, value))
+
+
+def antisolar_rain_context(samples: Sequence[SpatialSample], rates: Sequence[float], azimuth: float) -> dict[str, float]:
+    """Use the strongest known shower in a +/-60 degree, 2-20 km sector.
+
+    A missing sector falls back to the center only as explicitly marked evidence.
+    A measured dry sector must not fall back to wet observer data.
+    """
+    if len(samples) != len(rates):
+        raise ValueError("samples and rates must align")
+    candidates = []
+    if math.isfinite(azimuth):
+        angle = math.radians(azimuth)
+        for sample, rate in zip(samples, rates):
+            if not 2.0 <= sample.distance_km <= 20.0 or not math.isfinite(rate):
+                continue
+            projection = -(sample.dx_km * math.sin(angle) + sample.dy_km * math.cos(angle)) / sample.distance_km
+            if projection >= 0.5:
+                candidates.append(max(0.0, rate))
+    return {"antisolar_precipitation": max(candidates) if candidates else math.nan,
+            "antisolar_rain_samples": float(len(candidates))}

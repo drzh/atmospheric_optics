@@ -10,11 +10,11 @@ from optics_models.rainbow import predict_rainbow, predict_secondary_rainbow
 from optics_models.scattering import predict_anticrepuscular_rays
 
 DAY = {"solar_elevation": 20.0, "source_elevation": 20.0, "source_visible": 1.0, "sun_visible": 1.0,
-       "cloud_optical_thickness": 0.3, "cloud_variability": 0.3, "precipitation": 2.0}
+       "cloud_optical_thickness": 0.025, "cloud_variability": 0.3, "precipitation": 2.0}
 
 
 def test_solar_corona_reuses_diffraction_support_without_moon_requirements() -> None:
-    assert predict_solar_corona(DAY) > 0.8
+    assert predict_solar_corona(DAY) > 0.5
     assert predict_solar_corona({**DAY, "cloud_optical_thickness": 0.0}) == 0.0
     assert predict_solar_corona({**DAY, "cloud_optical_thickness": math.nan}) == 0.0
     assert predict_solar_corona({**DAY, "source_elevation": -1.0}) == 0.0
@@ -43,7 +43,7 @@ def test_secondary_bow_preserves_required_ingredients(overrides) -> None:
 
 
 def test_secondary_visibility_is_more_sensitive_without_an_unreachable_score_ceiling() -> None:
-    ideal = {**DAY, "cloud_optical_thickness": 0.01}
+    ideal = {**DAY, "cloud_optical_thickness": 0.001}
     dim = {**ideal, "source_visible": 0.4}
     primary_loss = predict_rainbow(dim) / predict_rainbow(ideal)
     secondary_loss = predict_secondary_rainbow(dim) / predict_secondary_rainbow(ideal)

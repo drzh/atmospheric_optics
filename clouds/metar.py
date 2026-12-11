@@ -63,7 +63,7 @@ def _raw_record(metar_data: Mapping[str, object]) -> Mapping[str, object]:
     candidate = metar_data.get("metar_raw") or metar_data.get("raw_record")
     if isinstance(candidate, Mapping):
         return candidate
-    if "rawOb" in metar_data or "clouds" in metar_data:
+    if any(name in metar_data for name in ("rawOb", "clouds", "wxString", "weather")):
         return metar_data
     return {}
 

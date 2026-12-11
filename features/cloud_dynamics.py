@@ -9,7 +9,7 @@ from collections.abc import Sequence
 PLATE_ALIGNMENT_DECAY_K = 1.0
 VERTICAL_VELOCITY_DECAY_K = 1.0
 DEFAULT_PLATE_ALIGNMENT = 0.5
-DEFAULT_CLOUD_VARIABILITY = 0.3
+DEFAULT_CLOUD_VARIABILITY = math.nan
 DEFAULT_WIND_STABILITY = 0.5
 
 
@@ -51,7 +51,7 @@ def compute_cloud_variability(
     if math.isfinite(scalar_value):
         return scalar_value
 
-    return _clamp_unit_interval(default)
+    return default if not math.isfinite(default) else _clamp_unit_interval(default)
 
 
 def compute_wind_stability(

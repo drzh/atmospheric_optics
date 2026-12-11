@@ -5,6 +5,7 @@ import math
 import pytest
 
 from features.extraction import compute_features
+from astronomy.lunar import relative_moonlight
 
 
 def test_compute_features_maps_weather_and_solar_inputs() -> None:
@@ -34,11 +35,11 @@ def test_compute_features_maps_weather_and_solar_inputs() -> None:
     assert math.isnan(result["ice_200mb"])
     assert math.isnan(result["wind_shear_250"])
     assert math.isnan(result["vertical_velocity_variance"])
-    assert result["thin_cirrus"] == pytest.approx(0.21703816345428795)
-    assert result["ice_presence"] == pytest.approx(0.21703816345428795)
+    assert result["thin_cirrus"] == pytest.approx(0.39784612118006996)
+    assert result["ice_presence"] == pytest.approx(35/38)
     assert result["plate_alignment"] == pytest.approx(0.5)
     assert result["wind_stability"] == pytest.approx(0.5)
-    assert result["cloud_variability"] == pytest.approx(0.3)
+    assert math.isnan(result["cloud_variability"])
     assert result["solar_elevation"] == pytest.approx(22.0)
     assert result["solar_azimuth"] == pytest.approx(180.0)
     assert result["sun_visible"] == pytest.approx(1.0)
@@ -70,7 +71,7 @@ def test_compute_features_handles_missing_values_gracefully() -> None:
     assert math.isnan(result["solar_azimuth"])
     assert result["plate_alignment"] == pytest.approx(0.5)
     assert result["wind_stability"] == pytest.approx(0.5)
-    assert result["cloud_variability"] == pytest.approx(0.3)
+    assert math.isnan(result["cloud_variability"])
     assert result["solar_elevation"] == pytest.approx(-1.0)
     assert result["sun_visible"] == pytest.approx(0.8175744761936437)
     assert result["sun_visibility"] == pytest.approx(0.8175744761936437)
@@ -95,8 +96,8 @@ def test_compute_features_uses_explicit_optical_thickness_and_normalizes_percent
     assert math.isnan(result["ice_cloud_fraction"])
     assert result["wind_shear_250"] == pytest.approx(0.2)
     assert math.isnan(result["vertical_velocity_variance"])
-    assert result["thin_cirrus"] == pytest.approx(0.33699672200000006)
-    assert result["ice_presence"] == pytest.approx(0.33699672200000006)
+    assert result["thin_cirrus"] == pytest.approx(0.75 * (x := -5 * math.log(0.6)/math.sin(math.radians(5))) * math.exp(1-x), abs=1e-15)
+    assert result["ice_presence"] == pytest.approx(0.5)
     assert result["plate_alignment"] == pytest.approx(0.8187307530779818)
     assert result["wind_stability"] == pytest.approx(0.8187307530779818)
     assert result["cloud_variability"] == pytest.approx(0.32659863237109044)
@@ -116,8 +117,8 @@ def test_compute_features_uses_ice_fraction_and_twilight_visibility() -> None:
 
     result = compute_features(weather, {"elevation": -3.0})
 
-    assert result["thin_cirrus"] == pytest.approx(0.4021920276213836)
-    assert result["ice_presence"] == pytest.approx(0.3217536220971069)
+    assert result["thin_cirrus"] == pytest.approx(0.6 * (x := -5 * math.log(0.8)/0.05) * math.exp(1-x), abs=1e-15)
+    assert result["ice_presence"] == pytest.approx(0.8)
     assert result["sun_visible"] == pytest.approx(0.18242552380635635)
     assert result["sun_visibility"] == pytest.approx(0.18242552380635635)
     assert result["plate_alignment"] == pytest.approx(0.5769498103804866)
@@ -137,8 +138,8 @@ def test_compute_features_uses_multi_layer_ice_and_condensate_proxy() -> None:
     result = compute_features(weather, {"elevation": 18.0})
 
     assert result["cloud_optical_thickness"] == pytest.approx(0.48)
-    assert result["thin_cirrus"] == pytest.approx(0.3063143087800897)
-    assert result["ice_presence"] == pytest.approx(0.47)
+    assert result["thin_cirrus"] == pytest.approx(0.8 * (x := -math.log(0.52)/math.sin(math.radians(18))) * math.exp(1-x))
+    assert result["ice_presence"] == pytest.approx(0.5)
 
 
 def test_compute_features_supports_lunar_visibility_and_darkness() -> None:
@@ -176,7 +177,7 @@ def test_lunar_brightness_honors_illuminance_and_retains_phase_fallback() -> Non
     dim = compute_features({}, {**moon, "illuminance": 0.01}, illumination="lunar", solar=solar)
     twilight = compute_features({}, {**moon, "illuminance": 0.8}, illumination="lunar", solar={"elevation": -12.0})
 
-    assert fallback["brightness_factor"] == pytest.approx(0.9**1.5)
+    assert fallback["brightness_factor"] == pytest.approx(relative_moonlight(0.9))
     assert dim["brightness_factor"] == pytest.approx(0.01)
     assert twilight["brightness_factor"] == pytest.approx(0.4)
 

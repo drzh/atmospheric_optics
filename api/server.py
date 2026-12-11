@@ -47,6 +47,8 @@ def build_prediction_response(
     spatial_resolution_km: float | None = None,
     lightweight: bool = False,
     debug: bool = False,
+    threshold_mode: str | None = None,
+    threshold_site: str | None = None,
 ) -> dict[str, object]:
     """Return a JSON-serializable prediction payload."""
 
@@ -66,6 +68,11 @@ def build_prediction_response(
     if debug:
         predictor_kwargs["debug"] = True
 
+    if threshold_mode is not None:
+        predictor_kwargs["threshold_mode"] = threshold_mode
+    if threshold_site is not None:
+        predictor_kwargs["threshold_site"] = threshold_site
+
     return predict_all(lat, lon, **predictor_kwargs)
 
 
@@ -84,6 +91,8 @@ if FASTAPI_AVAILABLE:
         spatial_resolution_km: float | None = None,
         lightweight: bool = False,
         debug: bool = False,
+        threshold_mode: str | None = None,
+        threshold_site: str | None = None,
     ) -> dict[str, object]:
         try:
             return build_prediction_response(
@@ -97,6 +106,8 @@ if FASTAPI_AVAILABLE:
                 spatial_resolution_km=spatial_resolution_km,
                 lightweight=lightweight,
                 debug=debug,
+                threshold_mode=threshold_mode,
+                threshold_site=threshold_site,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -126,6 +137,8 @@ else:
                     spatial_resolution_km=_optional_float(query, "spatial_resolution_km"),
                     lightweight=_optional_bool(query, "lightweight"),
                     debug=_optional_bool(query, "debug"),
+                    threshold_mode=_optional_string(query, "threshold_mode"),
+                    threshold_site=_optional_string(query, "threshold_site"),
                 )
             except ValueError as exc:
                 return _json_response(start_response, HTTPStatus.BAD_REQUEST, {"detail": str(exc)})

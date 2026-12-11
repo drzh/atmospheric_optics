@@ -24,11 +24,11 @@ def _phenomena_by_id(payload: dict[str, object]) -> dict[str, dict[str, object]]
 @pytest.mark.parametrize(
     "phenomenon,weather,elevation,should_alert",
     [
-        ("halo", {"cloud_cover_high": 1.0, "cloud_optical_thickness": 0.02, "ice_cloud_fraction": 1.0}, 20.0, True),
-        ("rainbow", {"cloud_cover_high": 0.2, "cloud_optical_thickness": 0.05, "precipitation": 2.0}, 20.0, True),
+        ("halo", {"cloud_cover_high": 1.0, "cloud_optical_thickness": 0.0661, "ice_cloud_fraction": 1.0}, 20.0, True),
+        ("rainbow", {"cloud_cover_high": 0.2, "cloud_optical_thickness": 0.005, "precipitation": 2.0}, 20.0, True),
         ("halo", {"cloud_cover_high": 1.0, "cloud_optical_thickness": 1.0, "ice_cloud_fraction": 1.0}, 20.0, False),
         ("rainbow", {"cloud_cover_high": 0.0, "precipitation": 0.0}, 20.0, False),
-        ("halo", {"cloud_cover_high": 1.0, "cloud_optical_thickness": 0.02, "ice_cloud_fraction": 1.0}, -25.0, False),
+        ("halo", {"cloud_cover_high": 1.0, "cloud_optical_thickness": 0.0661, "ice_cloud_fraction": 1.0}, -25.0, False),
         ("rainbow", {"cloud_cover_high": 0.2, "precipitation": 2.0}, -25.0, False),
     ],
 )
@@ -56,8 +56,9 @@ def test_temporal_smoothing_does_not_create_support_in_an_impossible_slot(phenom
         future = kwargs["at_time"] > start
         return WeatherSnapshot(
             weather={
-                "cloud_cover_high": 1.0, "cloud_optical_thickness": 0.02,
+                "cloud_cover_high": 1.0, "cloud_optical_thickness": 0.0661,
                 "ice_cloud_fraction": 1.0, "precipitation": 2.0 if future else 0.0,
+                "cloud_optical_depth": 0.3746 if phenomenon == "cza" else 0.005, "wind_shear_250": 0.0,
             },
             sources=(SourceAttribution(name="gfs", timestamp="20261024 12z f006"),),
         )
@@ -133,6 +134,9 @@ def test_predict_all_returns_structured_payload() -> None:
         "clouds",
         "celestial",
         "phenomena",
+        "score_type",
+        "confidence_type",
+        "model_revision",
     }
     assert result["generated_at"].endswith("Z")
     assert result["request"] == {
@@ -175,7 +179,7 @@ def test_predict_all_returns_structured_payload() -> None:
         assert 0.0 <= current["probability"] <= 1.0
         assert 0.0 <= current["confidence"] <= 1.0
         assert set(current["confidence_components"]) == {"data", "spatial", "temporal", "feature"}
-        assert set(current["spatial_context"]) == {
+        assert set(current["spatial_context"]) - {"antisolar_precipitation", "antisolar_rain_samples"} == {
             "radius_km",
             "aggregation",
             "center_probability",

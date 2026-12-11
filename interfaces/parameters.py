@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from math import isfinite
+from typing import Iterable
 
 WEATHER_MODES = ("forecast", "observed")
 ILLUMINATION_MODES = ("solar", "lunar")
@@ -19,16 +21,37 @@ def parse_at_time(value: str | None) -> datetime | None:
     return parsed_value.astimezone(timezone.utc)
 
 
-def parse_time_window_hours(value: str | None) -> tuple[int, ...] | None:
+def parse_time_window_hours(value: str | None) -> tuple[int | float, ...] | None:
     if value is None or not value.strip():
         return None
 
-    hours: list[int] = []
+    hours: list[int | float] = []
     for part in value.split(","):
         normalized_part = part.strip()
         if normalized_part:
-            hours.append(int(normalized_part))
+            hour = float(normalized_part)
+            if not isfinite(hour):
+                raise ValueError("Time offsets must be finite.")
+            hours.append(int(hour) if hour.is_integer() else hour)
     return tuple(hours)
+
+
+def normalize_time_offsets(
+    values: Iterable[int | float] | None,
+    default: tuple[int, ...],
+    maximum: int,
+) -> tuple[int | float, ...]:
+    if values is None:
+        return default
+    offsets: set[int | float] = {0}
+    for value in values:
+        try:
+            hour = float(value)
+        except (ValueError, TypeError, OverflowError):
+            continue
+        if 0 <= hour <= maximum:
+            offsets.add(int(hour) if hour.is_integer() else hour)
+    return tuple(sorted(offsets))
 
 
 def parse_csv_values(value: str | None) -> tuple[str, ...] | None:

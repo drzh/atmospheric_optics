@@ -50,7 +50,9 @@ def test_build_nomads_params_requests_phase_one_fields() -> None:
     assert params["var_TMP"] == "on"
     assert params["var_RH"] == "on"
     assert params["var_HCDC"] == "on"
-    assert params["var_APCP"] == "on"
+    assert params["var_PRATE"] == "on"
+    assert params["var_CRAIN"] == "on"
+    assert "var_APCP" not in params
     assert params["var_UGRD"] == "on"
     assert params["var_VGRD"] == "on"
     assert params["var_VVEL"] == "on"
@@ -65,7 +67,7 @@ def test_extract_weather_payload_applies_unit_conversions() -> None:
         weather.GribRecord("2026040700", "2026040706", "HCDC", "high cloud layer", 263.25, 32.75, 85.0),
         weather.GribRecord("2026040700", "2026040706", "HCDC", "high cloud layer", 263.00, 32.75, 70.0),
         weather.GribRecord("2026040700", "2026040706", "HCDC", "high cloud layer", 263.25, 32.50, 40.0),
-        weather.GribRecord("2026040700", "2026040706", "APCP", "surface", 263.25, 32.75, 1.8),
+        weather.GribRecord("2026040700", "2026040706", "PRATE", "surface", 263.25, 32.75, 0.0005),
         weather.GribRecord("2026040700", "2026040706", "UGRD", "250 mb", 263.25, 32.75, 10.0),
         weather.GribRecord("2026040700", "2026040706", "UGRD", "250 mb", 263.00, 32.75, 14.0),
         weather.GribRecord("2026040700", "2026040706", "UGRD", "250 mb", 263.25, 32.50, 12.0),
@@ -294,10 +296,10 @@ def test_extract_metar_precipitation_flags_rain_weather_codes() -> None:
 
     payload = weather._extract_metar_precipitation(record)
 
-    assert payload == pytest.approx(1.0)
+    assert payload == pytest.approx(0.3)
 
 
-@pytest.mark.parametrize("wx,expected", [("-RA", 1.0), ("FZDZ", 1.0), ("TSRA", 1.0), ("TS", 0.0), ("VCSH", 0.0), ("SN", 0.0)])
+@pytest.mark.parametrize("wx,expected", [("-RA", 0.3), ("FZDZ", 0.2), ("TSRA", 1.0), ("TS", 0.0), ("VCSH", 0.5), ("SN", 0.0)])
 def test_liquid_precipitation_requires_rain_or_drizzle(wx, expected) -> None:
     record = {"rawOb": f"METAR KRAL 250353Z 00000KT 10SM {wx} CLR 20/10 A3000 RMK RAB05E15"}
     assert weather._extract_metar_precipitation(record) == expected
@@ -611,44 +613,37 @@ def test_collect_observed_sources_reports_gfs_fallback_when_goes_missing() -> No
     )
 
 
-def test_find_latest_goes_object_prefers_bucket_family_before_recency(monkeypatch) -> None:
+def test_find_latest_goes_object_skips_stale_preferred_scan(monkeypatch) -> None:
     monkeypatch.setattr(weather, "_preferred_goes_buckets", lambda lon: ("east", "west"))
 
     def fake_list_s3_keys(bucket: str, prefix: str) -> tuple[str, ...]:
-        if bucket == "east" and prefix.endswith("/01/"):
-            return ("east-file.nc",)
+        if bucket == "east" and prefix.endswith("/16/"):
+            return ("OR_ABI-L2-CCLC-M6_G19_s20260971600000_e20260971603000_c20260971604000.nc",)
         if bucket == "west" and prefix.endswith("/17/"):
-            return ("west-file.nc",)
+            return ("OR_ABI-L2-CCLC-M6_G18_s20260971700000_e20260971703000_c20260971704000.nc",)
         return ()
 
     monkeypatch.setattr(weather, "_list_s3_keys", fake_list_s3_keys)
-
-    bucket, key = weather._find_latest_goes_object(
-        datetime(2026, 4, 7, 17, 0, tzinfo=timezone.utc),
-        lon=-96.8,
-    )
-
-    assert bucket == "east"
-    assert key == "east-file.nc"
+    bucket, key = weather._find_latest_goes_object(datetime(2026, 4, 7, 17, 5, tzinfo=timezone.utc), lon=-96.8)
+    assert bucket == "west"
+    assert "_G18_" in key
 
 
 def test_get_goes_observation_cleans_temporary_download_directory_when_not_persisting(monkeypatch) -> None:
     captured_dirs: list[Path] = []
 
-    def fake_find_latest_goes_object(
-        now: datetime,
-        lon: float,
-        product_prefix: str = weather.GOES_PRODUCT_PREFIX,
-    ) -> tuple[str, str]:
-        if product_prefix == weather.GOES_CLOUD_DEPTH_PRODUCT_PREFIX:
-            return (
-                "bucket",
-                "OR_ABI-L2-CODC-M6_G19_s20260971700000_e20260971703000_c20260971704000.nc",
-            )
+    def fake_find_latest_goes_object(now: datetime, lon: float) -> tuple[str, str]:
         return (
             "bucket",
-            "OR_ABI-L2-CCLC-M6_G19_s20260971700000_e20260971703000_c20260971704000.nc",
+            "ABI-L2-CCLC/2026/097/17/OR_ABI-L2-CCLC-M6_G19_s20260971700000_e20260971703000_c20260971704000.nc",
         )
+
+    def fake_list(bucket, prefix):
+        if prefix.startswith(weather.GOES_CLOUD_DEPTH_PRODUCT_PREFIX):
+            return (
+                "ABI-L2-CODC/2026/097/17/OR_ABI-L2-CODC-M6_G19_s20260971700000_e20260971703000_c20260971704000.nc",
+            )
+        return ()
 
     def fake_download_goes_object(bucket: str, key: str, download_dir: Path | None) -> Path:
         assert download_dir is not None
@@ -659,16 +654,19 @@ def test_get_goes_observation_cleans_temporary_download_directory_when_not_persi
 
     monkeypatch.setattr(weather, "_find_latest_goes_object", fake_find_latest_goes_object)
     monkeypatch.setattr(weather, "_download_goes_object", fake_download_goes_object)
-    monkeypatch.setattr(weather, "_extract_goes_cloud_cover_sample", lambda path, lat, lon: (0.8, (0.8, 0.7, 0.75)))
-    monkeypatch.setattr(weather, "_extract_goes_total_cloud_cover_sample", lambda path, lat, lon: (0.9, (0.9, 0.8)))
-    monkeypatch.setattr(weather, "_extract_goes_cloud_optical_thickness", lambda path, lat, lon: 0.4)
+    monkeypatch.setattr(weather, "_list_s3_keys", fake_list)
+    monkeypatch.setattr(
+        weather, "_extract_goes_cloud_layers",
+        lambda *_: {"high": (0.8, 0.7, 0.75), "low": (0.15,), "mid": (0.1,), "total": (1.0, 0.8)},
+    )
+    monkeypatch.setattr(weather, "_extract_goes_product_grid", lambda *_: (-5 * math.log(0.6),))
 
     observation = weather._get_goes_observation(32.8, -96.8, download_dir=None)
 
     assert observation.downloaded_path is None
     assert observation.high_cloud_cover == pytest.approx(0.8)
     assert observation.total_cloud_cover == pytest.approx(0.9)
-    assert observation.total_cloud_cover_grid == pytest.approx((0.9, 0.8))
+    assert observation.total_cloud_cover_grid == pytest.approx((1.0, 0.8))
     assert observation.cloud_optical_thickness == pytest.approx(0.4)
     assert captured_dirs
     assert all(not captured_dir.exists() for captured_dir in captured_dirs)

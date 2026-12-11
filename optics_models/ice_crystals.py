@@ -6,7 +6,8 @@ import math
 from dataclasses import dataclass, field
 from typing import Mapping
 
-from optics_models.combination import ModelComponents, combine_log
+from optics_models.probability import source_path_visibility
+from optics_models.combination import ModelComponents, combine_log, elevation_gate
 from optics_models.probability import (
     DEFAULT_WEIGHTS,
     ModelWeights,
@@ -29,13 +30,7 @@ def _ice_crystal_support(features: Mapping[str, float]) -> float:
 
 
 def _source_visibility(features: Mapping[str, float], *, cloud_penalty: float = 1.0) -> float:
-    return (
-        unit_feature(features, "source_visible", default=unit_feature(features, "sun_visible"))
-        * math.exp(
-        -(cloud_penalty * unit_feature(features, "cloud_optical_thickness"))
-        )
-        * unit_feature(features, "brightness_factor", default=1.0)
-    )
+    return source_path_visibility(features, ice_display=True)
 
 
 @dataclass(frozen=True)
@@ -70,6 +65,7 @@ DEFAULT_CIRCUMHORIZONTAL_ARC_PARAMETERS = CircumhorizontalArcParameters()
 DEFAULT_UPPER_TANGENT_ARC_PARAMETERS = UpperTangentArcParameters()
 DEFAULT_SUN_PILLAR_PARAMETERS = SunPillarParameters()
 CIRCUMHORIZONTAL_MIN_ELEVATION = 58.0
+PILLAR_MIN_ELEVATION = -6.0
 
 
 def predict_circumhorizontal_arc(
@@ -80,7 +76,7 @@ def predict_circumhorizontal_arc(
 ) -> float | ModelComponents:
     """Predict the probability of a circumhorizontal arc."""
 
-    physical = _ice_crystal_support(features)
+    physical = _ice_crystal_support(features) * unit_feature(features, "plate_alignment", default=0.5)
     visibility = _source_visibility(features)
     source_elevation = _source_elevation(features)
     geometry = sigmoid(
@@ -92,14 +88,15 @@ def predict_circumhorizontal_arc(
         mu=parameters.geometry_mu,
         sigma=parameters.geometry_sigma,
     )
-    if not CIRCUMHORIZONTAL_MIN_ELEVATION < source_elevation <= 90.0:
+    eligible = elevation_gate(source_elevation, CIRCUMHORIZONTAL_MIN_ELEVATION, include_minimum=False)
+    if not eligible:
         geometry = 0.0
     return combine_log(
         physical,
         visibility,
         geometry,
         parameters.weights,
-        return_components=return_components,
+        return_components=return_components, geometry_eligible=eligible,
     )
 
 
@@ -111,7 +108,7 @@ def predict_upper_tangent_arc(
 ) -> float | ModelComponents:
     """Predict the probability of an upper tangent arc."""
 
-    physical = _ice_crystal_support(features)
+    physical = _ice_crystal_support(features) * unit_feature(features, "column_alignment", default=0.5)
     visibility = _source_visibility(features)
     source_elevation = _source_elevation(features)
     geometry = gaussian(
@@ -123,12 +120,13 @@ def predict_upper_tangent_arc(
         k=parameters.geometry_max_elevation_k,
         x0=parameters.geometry_max_elevation_x0,
     ))
+    eligible = elevation_gate(source_elevation, 0.0)
     return combine_log(
         physical,
         visibility,
         geometry,
         parameters.weights,
-        return_components=return_components,
+        return_components=return_components, geometry_eligible=eligible,
     )
 
 
@@ -140,11 +138,8 @@ def predict_sun_pillar(
 ) -> float | ModelComponents:
     """Predict the probability of a sun pillar."""
 
-    physical = unit_feature(features, "ice_presence") * max(
-        unit_feature(features, "thin_cirrus"),
-        unit_feature(features, "humidity_250"),
-    )
-    physical *= 0.7 + (0.3 * unit_feature(features, "wind_stability", default=0.5))
+    cloud_support = _ice_crystal_support(features) * unit_feature(features, "plate_alignment", default=0.5)
+    physical = max(cloud_support, 0.65 * unit_feature(features, "ice_crystals_surface"))
     visibility = _source_visibility(features, cloud_penalty=parameters.cloud_penalty)
     source_elevation = _source_elevation(features)
     geometry = gaussian(
@@ -156,10 +151,11 @@ def predict_sun_pillar(
         k=parameters.geometry_max_elevation_k,
         x0=parameters.geometry_max_elevation_x0,
     ))
+    eligible = elevation_gate(source_elevation, PILLAR_MIN_ELEVATION, parameters.geometry_max_elevation_x0)
     return combine_log(
         physical,
         visibility,
         geometry,
         parameters.weights,
-        return_components=return_components,
+        return_components=return_components, geometry_eligible=eligible,
     )

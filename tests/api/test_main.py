@@ -159,3 +159,20 @@ def test_wsgi_predict_route_returns_json(monkeypatch) -> None:
 
     assert captured["status"] == "200 OK"
     assert json.loads(body) == _sample_payload()
+
+
+def test_api_forwards_policy_mode_and_site(monkeypatch):
+    from api import server
+
+    calls = []
+
+    def fake_predict(lat, lon, **kwargs):
+        calls.append(kwargs)
+        return {"threshold_policy_version": "example"}
+
+    monkeypatch.setattr(server, "predict_all", fake_predict)
+    assert server.build_prediction_response(30, -97, threshold_mode="fixed", threshold_site="field-a") == {
+        "threshold_policy_version": "example",
+    }
+    assert calls[0]["threshold_mode"] == "fixed"
+    assert calls[0]["threshold_site"] == "field-a"

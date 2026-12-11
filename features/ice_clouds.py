@@ -11,11 +11,15 @@ def compute_thin_cirrus(
     cirrus_coverage: float,
     cloud_optical_thickness: float,
     decay_k: float = THIN_CIRRUS_DECAY_K,
+    *, source_mu: float | None = None,
 ) -> float:
     """Estimate the fraction of optically thin cirrus support."""
 
     if not math.isfinite(cirrus_coverage) or not math.isfinite(cloud_optical_thickness):
         return math.nan
+    if source_mu is not None:
+        x = max(0.0, cloud_optical_thickness) / max(0.05, source_mu)
+        return _clamp_unit_interval(cirrus_coverage) * x * math.exp(1.0 - x)
     return _clamp_unit_interval(cirrus_coverage) * math.exp(
         -max(0.0, decay_k) * _clamp_unit_interval(cloud_optical_thickness)
     )

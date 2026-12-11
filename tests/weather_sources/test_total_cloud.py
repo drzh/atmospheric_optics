@@ -56,3 +56,36 @@ def test_total_cloud_data_is_attributed_to_goes_even_without_high_cloud() -> Non
     goes = weather.GoesObservation("noaa-goes19", "key", math.nan, timestamp="now", total_cloud_cover=0.5)
     sources = weather._collect_observed_sources(metar, goes, None)
     assert any(source.name == "goes-east" for source in sources)
+
+
+def test_ccl_layers_use_percent_fractions_and_reject_non_good_quality(tmp_path, monkeypatch) -> None:
+    netcdf = pytest.importorskip("netCDF4")
+    path = tmp_path / "layers.nc"
+    with netcdf.Dataset(path, "w") as dataset:
+        dataset.createDimension("y", 1)
+        dataset.createDimension("x", 3)
+        for name, values in {
+            "CF1": [[30, 99, 99]], "CF2": [[20, 99, 99]], "CF3": [[50, 99, 99]],
+            "CF4": [[7, 99, 99]], "CF5": [[0, 99, 99]], "DQF": [[0, 1, 2]],
+        }.items():
+            dataset.createVariable(name, "u1", ("y", "x"))[:] = values
+        dataset.createVariable("TCF", "f4", ("y", "x"))[:] = [[0.7, 0.99, 1.0]]
+    monkeypatch.setattr(weather, "_resolve_goes_window", lambda *args, **kwargs: (slice(None), slice(None)))
+    layers = weather._extract_goes_cloud_layers(path, 32.847, -96.806)
+    assert layers == {
+        "low": pytest.approx((0.30,)), "mid": pytest.approx((0.50,)),
+        "high": pytest.approx((0.07,)), "total": pytest.approx((0.70,)),
+    }
+
+
+def test_observed_ice_phase_requires_an_upper_cloud_top():
+    metar = weather.MetarObservation("", {"rawOb": "METAR KDAL 251353Z 00000KT 1SM IC BCFG SCT020 M02/M03 A3000"}, 0, 0, "")
+    observation = weather.GoesObservation(
+        "noaa-goes19", "key", 0.2, product_fields={"goes_phase_code": 1, "goes_cloud_top_m": 7000},
+    )
+    payload = weather._compose_observed_weather(metar, observation)
+    assert payload["ice_phase"] == 0
+    assert payload["ice_crystals_surface"] == 1
+    assert payload["fog_patchy"] == 1
+    observation.product_fields["goes_cloud_top_m"] = 1200
+    assert "ice_phase" not in weather._compose_observed_weather(metar, observation)

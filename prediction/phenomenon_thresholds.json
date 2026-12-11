@@ -1,0 +1,147 @@
+{
+  "schema_version": 1,
+  "policy_version": "thresholds-2026-12-v1",
+  "model_revision": "physics-2026-12-10-r2",
+  "mode": "hybrid",
+  "defaults": {
+    "min_alert_input_quality": 0.6
+  },
+  "phenomena": {
+    "halo": {
+      "fixed_watch": 0.25,
+      "fixed_alert": 0.45,
+      "watch_floor": 0.25,
+      "alert_floor": 0.3,
+      "watch_quantile": 0.9,
+      "alert_quantile": 0.97
+    },
+    "parhelia": {
+      "fixed_watch": 0.1,
+      "fixed_alert": 0.18,
+      "watch_floor": 0.1,
+      "alert_floor": 0.12,
+      "watch_quantile": 0.9,
+      "alert_quantile": 0.97
+    },
+    "cza": {
+      "fixed_watch": 0.1,
+      "fixed_alert": 0.2,
+      "watch_floor": 0.1,
+      "alert_floor": 0.15,
+      "watch_quantile": 0.85,
+      "alert_quantile": 0.95
+    },
+    "circumhorizontal_arc": {
+      "fixed_watch": 0.1,
+      "fixed_alert": 0.2,
+      "watch_floor": 0.1,
+      "alert_floor": 0.15,
+      "watch_quantile": 0.85,
+      "alert_quantile": 0.95
+    },
+    "upper_tangent_arc": {
+      "fixed_watch": 0.1,
+      "fixed_alert": 0.2,
+      "watch_floor": 0.1,
+      "alert_floor": 0.15,
+      "watch_quantile": 0.85,
+      "alert_quantile": 0.95
+    },
+    "sun_pillar": {
+      "fixed_watch": 0.1,
+      "fixed_alert": 0.2,
+      "watch_floor": 0.1,
+      "alert_floor": 0.15,
+      "watch_quantile": 0.85,
+      "alert_quantile": 0.95
+    },
+    "crepuscular_rays": {
+      "fixed_watch": 0.2,
+      "fixed_alert": 0.35,
+      "watch_floor": 0.2,
+      "alert_floor": 0.25,
+      "watch_quantile": 0.9,
+      "alert_quantile": 0.98
+    },
+    "anticrepuscular_rays": {
+      "fixed_watch": 0.15,
+      "fixed_alert": 0.3,
+      "watch_floor": 0.15,
+      "alert_floor": 0.2,
+      "watch_quantile": 0.9,
+      "alert_quantile": 0.98
+    },
+    "rainbow": {
+      "fixed_watch": 0.15,
+      "fixed_alert": 0.3,
+      "watch_floor": 0.15,
+      "alert_floor": 0.2,
+      "watch_quantile": 0.9,
+      "alert_quantile": 0.97
+    },
+    "secondary_rainbow": {
+      "fixed_watch": 0.08,
+      "fixed_alert": 0.15,
+      "watch_floor": 0.08,
+      "alert_floor": 0.1,
+      "watch_quantile": 0.85,
+      "alert_quantile": 0.95
+    },
+    "solar_corona": {
+      "fixed_watch": 0.15,
+      "fixed_alert": 0.25,
+      "watch_floor": 0.15,
+      "alert_floor": 0.2,
+      "watch_quantile": 0.9,
+      "alert_quantile": 0.97
+    },
+    "fogbow": {
+      "fixed_watch": 0.1,
+      "fixed_alert": 0.2,
+      "watch_floor": 0.1,
+      "alert_floor": 0.15,
+      "watch_quantile": 0.85,
+      "alert_quantile": 0.95
+    },
+    "lunar_halo": {
+      "fixed_watch": 0.15,
+      "fixed_alert": 0.3,
+      "watch_floor": 0.15,
+      "alert_floor": 0.2,
+      "watch_quantile": 0.9,
+      "alert_quantile": 0.97
+    },
+    "paraselenae": {
+      "fixed_watch": 0.08,
+      "fixed_alert": 0.15,
+      "watch_floor": 0.08,
+      "alert_floor": 0.1,
+      "watch_quantile": 0.85,
+      "alert_quantile": 0.95
+    },
+    "lunar_pillar": {
+      "fixed_watch": 0.08,
+      "fixed_alert": 0.15,
+      "watch_floor": 0.08,
+      "alert_floor": 0.1,
+      "watch_quantile": 0.85,
+      "alert_quantile": 0.95
+    },
+    "lunar_corona": {
+      "fixed_watch": 0.1,
+      "fixed_alert": 0.2,
+      "watch_floor": 0.1,
+      "alert_floor": 0.15,
+      "watch_quantile": 0.85,
+      "alert_quantile": 0.95
+    },
+    "moonbow": {
+      "fixed_watch": 0.05,
+      "fixed_alert": 0.1,
+      "watch_floor": 0.05,
+      "alert_floor": 0.07,
+      "watch_quantile": 0.85,
+      "alert_quantile": 0.95
+    }
+  }
+}

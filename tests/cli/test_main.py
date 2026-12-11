@@ -172,3 +172,19 @@ def test_cli_main_prints_multi_location_prediction_json(capsys, monkeypatch) -> 
     assert [entry["site"] for entry in output["locations"]] == ["Dallas", "Austin"]
     assert output["locations"][0]["prediction"]["request"]["location"]["site"] == "Dallas"
     assert output["locations"][1]["prediction"]["request"]["location"]["site"] == "Austin"
+
+
+def test_cli_forwards_policy_mode_and_site(monkeypatch, capsys):
+    from cli import command
+
+    calls = []
+
+    def fake_predict(lat, lon, **kwargs):
+        calls.append(kwargs)
+        return {"request": {"location": {"lat": lat, "lon": lon}}, "phenomena": []}
+
+    monkeypatch.setattr(command, "predict_all", fake_predict)
+    assert command.main(["--lat", "30", "--lon", "-97", "--site", "field-a", "--threshold-mode", "adaptive"]) == 0
+    capsys.readouterr()
+    assert calls[0]["threshold_mode"] == "adaptive"
+    assert calls[0]["threshold_site"] == "field-a"

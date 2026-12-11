@@ -27,10 +27,10 @@ def test_predict_halo_matches_quantitative_ice_visibility_geometry_model() -> No
     probability = predict_halo(features)
     parhelia_probability = predict_parhelia(features)
 
-    assert probability == pytest.approx(0.2, abs=0.03)
+    assert probability == pytest.approx((0.55 * 0.6)**1.2)
     assert parhelia_probability < probability
     assert predict_parhelia({**features, "plate_alignment": 0.3}) < parhelia_probability
-    assert predict_halo({**features, "cloud_optical_thickness": 0.9}) < probability
+    assert predict_halo({**features, "cloud_optical_thickness": 0.9}) == probability  # depth already in P
     assert predict_halo({**features, "thin_cirrus": 0.15}) < probability
 
 
@@ -41,6 +41,7 @@ def test_predict_cza_prefers_optimal_solar_elevation_with_strict_geometry() -> N
         "cloud_optical_thickness": 0.2,
         "solar_elevation": 22.0,
         "sun_visible": 1.0,
+        "plate_alignment": 1.0,
     }
     off_angle_features = {**optimal_features, "solar_elevation": 40.0}
 
@@ -67,6 +68,7 @@ def test_predict_circumhorizontal_arc_requires_high_solar_elevation() -> None:
         "thin_cirrus": 0.6,
         "cloud_optical_thickness": 0.2,
         "solar_elevation": 66.0,
+        "plate_alignment": 1.0,
         "sun_visible": 1.0,
     }
 
@@ -80,6 +82,7 @@ def test_predict_upper_tangent_arc_prefers_low_solar_elevation() -> None:
         "thin_cirrus": 0.6,
         "cloud_optical_thickness": 0.2,
         "solar_elevation": 12.0,
+        "column_alignment": 1.0,
         "sun_visible": 1.0,
     }
 
@@ -90,7 +93,8 @@ def test_predict_upper_tangent_arc_prefers_low_solar_elevation() -> None:
 def test_predict_sun_pillar_prefers_low_sun_with_ice_support() -> None:
     optimal_features = {
         "ice_presence": 0.55,
-        "thin_cirrus": 0.45,
+        "thin_cirrus": 0.6,
+        "plate_alignment": 1.0,
         "cloud_optical_thickness": 0.2,
         "humidity_250": 0.9,
         "solar_elevation": 2.0,
@@ -106,7 +110,7 @@ def test_predict_crepuscular_rays_prefers_broken_cloud_and_low_sun() -> None:
     optimal_features = {
         "cirrus_coverage": 0.5,
         "cloud_variability": 0.5,
-        "cloud_optical_thickness": 0.2,
+        "cloud_optical_thickness": 0.005,
         "solar_elevation": 6.0,
         "sun_visible": 1.0,
     }
@@ -121,7 +125,7 @@ def test_predict_fogbow_prefers_foggy_low_visibility_with_limited_rain() -> None
         "fog_presence": 1.0,
         "surface_visibility": 0.8,
         "precipitation": 0.0,
-        "cloud_optical_thickness": 0.15,
+        "cloud_optical_thickness": 0.01,
         "solar_elevation": 15.0,
         "sun_visible": 1.0,
     }
@@ -135,7 +139,7 @@ def test_lunar_variants_use_source_visibility_and_brightness() -> None:
     features = {
         "ice_presence": 0.55,
         "thin_cirrus": 0.6,
-        "cloud_optical_thickness": 0.2,
+        "cloud_optical_thickness": 0.01,
         "source_elevation": 20.0,
         "source_visible": 0.95,
         "brightness_factor": 0.9,
@@ -153,7 +157,8 @@ def test_lunar_variants_use_source_visibility_and_brightness() -> None:
 
 def test_predict_lunar_corona_prefers_thin_uniform_cloud_with_bright_moon() -> None:
     optimal_features = {
-        "cloud_optical_thickness": 0.3,
+        "cloud_optical_thickness": 0.025,
+        "source_elevation": 60.0,
         "cloud_variability": 0.3,
         "source_visible": 0.95,
         "brightness_factor": 0.9,

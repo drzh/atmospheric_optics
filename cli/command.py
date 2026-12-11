@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -23,6 +24,7 @@ from interfaces.parameters import (
     parse_time_window_hours,
 )
 from prediction.pipeline import predict_all
+from prediction.thresholds import THRESHOLD_MODES
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -79,7 +81,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--time-window-hours",
         type=str,
-        help="Comma-separated forecast offsets in hours, such as 0,1,2,3.",
+        help="Comma-separated offsets in hours, such as 0,0.25,0.5,1.",
     )
     parser.add_argument(
         "--phenomena",
@@ -90,6 +92,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--spatial-resolution-km",
         type=float,
         help="Optional 3x3 sample spacing in kilometers within the adaptive radius.",
+    )
+    parser.add_argument(
+        "--threshold-mode",
+        choices=THRESHOLD_MODES,
+        help="Add suitability decisions using the selected threshold policy mode.",
     )
     parser.add_argument(
         "--lightweight",
@@ -258,6 +265,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.debug:
         predictor_kwargs["debug"] = True
 
+    if args.threshold_mode is not None:
+        predictor_kwargs["threshold_mode"] = args.threshold_mode
+
     include_site = args.site is not None or len(locations) > 1
     payloads = [
         _enrich_prediction_location(
@@ -265,6 +275,9 @@ def main(argv: list[str] | None = None) -> int:
                 float(location["lat"]),
                 float(location["lon"]),
                 **predictor_kwargs,
+                **({"threshold_site": str(location["site"])} if location.get("site") and (
+                    args.threshold_mode is not None or os.getenv("ATMOSPHERIC_OPTICS_THRESHOLD_CONFIG")
+                ) else {}),
             ),
             location,
             include_site=include_site,

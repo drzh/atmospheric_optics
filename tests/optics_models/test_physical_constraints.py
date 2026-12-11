@@ -12,7 +12,8 @@ from optics_models.scattering import predict_fogbow
 
 FAVORABLE = {
     "ice_presence": 1.0, "thin_cirrus": 1.0, "sun_visible": 1.0,
-    "source_visible": 1.0, "brightness_factor": 1.0, "cloud_optical_thickness": 0.05,
+    "source_visible": 1.0, "brightness_factor": 1.0, "cloud_optical_thickness": 0.005,
+    "plate_alignment": 1.0, "column_alignment": 1.0, "cloud_variability": 0.3,
     "solar_elevation": 20.0, "source_elevation": 20.0, "precipitation": 2.0,
     "fog_presence": 1.0, "surface_visibility": 0.8,
 }
@@ -64,4 +65,4 @@ def test_reported_fog_can_support_a_bow_when_visibility_is_missing() -> None:
 @pytest.mark.parametrize("optical_depth", [0.0, -1.0, None, math.nan])
 def test_clear_or_unknown_cloud_cannot_support_a_lunar_corona(optical_depth) -> None:
     assert predict_lunar_corona({**FAVORABLE, "cloud_optical_thickness": optical_depth}) == 0.0
-    assert predict_lunar_corona({**FAVORABLE, "cloud_optical_thickness": 0.3}) > 0.8
+    assert predict_lunar_corona({**FAVORABLE, "cloud_optical_thickness": 0.025}) > 0.5

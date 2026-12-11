@@ -175,7 +175,7 @@ CLI options:
 - `--mode`: `forecast` or `observed`
 - `--illumination`: `solar`, `lunar`, or `solar,lunar`; defaults to `solar,lunar`
 - `--at-time`: optional ISO 8601 prediction time
-- `--time-window-hours`: optional comma-separated horizon offsets such as `0,1,2,3`
+- `--time-window-hours`: optional comma-separated offsets in hours such as `0,0.25,0.5,1`
 - `--phenomena`: optional comma-separated subset such as `halo,fogbow`
 - `--spatial-resolution-km`: optional 3x3 sample spacing inside the adaptive spatial radius
 - `--lightweight`: skip spatial sampling and evaluate only the center point
@@ -454,13 +454,13 @@ Observed mode:
 - Aviation Weather Center METAR observations for precipitation and cloud layers
 - NOAA/NWS station discovery for locating nearby observing stations
 - NOAA GFS fallback for upper-air, condensate, and other unavailable observed-mode inputs
-- observed-mode timelines reuse the spatially sampled weather field and evolve only solar geometry through the horizon
+- Observed timelines update celestial geometry at each slot and can advect recent cloud observations for the first hour.
 
 Fallback behavior:
 
 - If GOES cloud optical depth is unavailable, the predictor falls back to a hybrid optical-thickness proxy built from GFS condensate support and `humidity_250`.
 - If both GOES optical depth and GFS condensate support are unavailable, cloud optical thickness falls back to `cirrus_coverage * 0.5`.
-- Observed-mode time-window output uses persistence for the weather fields and updates solar geometry across the horizon.
+- Observed timelines use persistence for weather fields without time-matched advection inputs.
 - If the latest GFS cycle is unavailable, forecast mode falls back to older cycles quietly before failing.
 - Confidence now combines explicit data, feature, spatial, and temporal components, with source quality folded into the data term.
 - Lunar mode uses the same weather field but switches the active geometry and visibility source to the Moon, including moon-phase and sky-darkness scaling.
@@ -482,17 +482,18 @@ Shared implementation details:
 - `temp_250` is the 250 mb temperature in Celsius.
 - `humidity_250` is normalized to a 0-1 fraction.
 - `cirrus_coverage` is sourced from GOES/GFS high cloud coverage and normalized to 0-1.
-- `cloud_optical_thickness` uses this priority:
-  GOES cloud optical depth -> hybrid fallback `0.6 * condensate_proxy + 0.4 * humidity_250` -> `cirrus_coverage * 0.5`
-- `thin_cirrus = cirrus_coverage * exp(-2.0 * cloud_optical_thickness)`
-- `ice_presence = 0.3 * ice_300mb + 0.4 * ice_250mb + 0.3 * ice_200mb` when multi-layer ice support is available, otherwise it falls back to the earlier thin-cirrus / ice-fraction proxy
-- `plate_alignment = exp(-wind_shear_250) * exp(-vertical_velocity_variance)` when both inputs are available
-- `wind_stability = exp(-wind_shear_250 - vertical_velocity_variance)`
-- `cloud_variability` is derived from a 3x3 cloud-cover neighborhood when present, otherwise fallback `0.3`
-- `source_visible = sigmoid(source_elevation; 1.5, -2.0)` with lunar mode further scaled by moon phase and sky darkness
-- `brightness_factor = 1.0` in solar mode, and `moon_illuminance * sky_darkness` in lunar mode. Supplied illuminance is honored; absent illuminance falls back to `moon_phase^1.5`.
-- `precipitation` is a non-negative precipitation signal.
-- `surface_visibility` (statute miles) and `fog_presence` are populated from METAR parsing, so they are most informative in `observed` mode. Current weather groups are parsed separately from station identifiers and remarks. Liquid precipitation requires a rain/drizzle code; thunder alone and vicinity showers do not establish liquid rain at the station.
+- `cloud_optical_depth` preserves raw GOES COD. `cloud_optical_thickness` retains its legacy normalized representation. GFS condensate/RH-derived optical-depth values are heuristic proxies, not measured column COD.
+- `mu = max(0.05, sin(source_elevation))` (degrees converted to radians); `thin_cirrus = cirrus_coverage * (tau/mu) * exp(1 - tau/mu)`.
+- `ice_phase` is explicit phase evidence, condensate ice fraction, or a temperature prior (0 C to -38 C); missing phase uses a weak 0.5 prior with high-cloud evidence. A zero model ice amount is not missing. `ice_presence` is retained as a compatibility alias for phase.
+- `source_gap = (1 - low_cloud_cover) * (1 - mid_cloud_cover)` for known layers, with a conservative total-minus-high fallback when lower layers are missing. `source_transmission = exp(-tau/mu)`.
+- Ice displays use source gap and brightness but not a second cirrus optical-depth penalty; other updated models use gap and slant-path transmission.
+- `plate_alignment` and `column_alignment` use a dry bulk Richardson-number proxy when 200/300 mb wind and temperature are available. Horizontal wind spread is retained as `wind_spread_250` (`wind_shear_250` legacy alias); it is not vertical shear.
+- `cloud_variability` comes from total-cloud neighborhoods when available; missing variability is NaN, not an optimal corona input.
+- `source_visible` is the horizon sigmoid. Lunar brightness combines phase-angle illuminance, optical airmass, and sky darkness. The lunar geometry includes orbital perturbations, topocentric parallax, and standard refraction.
+- Forecast rain uses instantaneous GFS PRATE converted from kg m^-2 s^-1 to mm/h. Instantaneous CRAIN screens known non-rain cases. METAR intensity and vicinity codes provide a rain-rate proxy.
+- Rainbows, secondary rainbows and moonbows use known 2–20 km antisource-sector precipitation with observer illumination. When the sector is unavailable, center rain is an explicitly lower-information fallback; `antisolar_rain_samples` identifies the directional evidence.
+- `surface_visibility` (statute miles) and `fog_presence` are populated from METAR parsing.
+- `score_type` is `uncalibrated_suitability`; `confidence_type` is `input_quality`. `current.input_quality` aliases legacy `confidence`. Existing probability fields remain for compatibility.
 - Predictor output also includes:
   `confidence`, a weighted blend of the explicit `confidence_components`
   `timeline`, a 0-3 hour forecast window with `now`, `1h`, `2h`, and `3h`
@@ -523,29 +524,29 @@ Where `clamp()` limits a value to the `0..1` interval. With `P = V = G = 1`, the
 
 ```text
 P = ice_presence * thin_cirrus
-V = sun_visible * exp(-cloud_optical_thickness)
-G = gaussian(solar_elevation; 20.0, 20.0)
+V = source_visible * source_gap * brightness_factor
+G = clamp((source_elevation + 1) / 6)  # zero outside [-1, 90]
 Probability = combine_log(P, V, G)
 ```
 
-Rule summary: halos favor thin icy cirrus, visible sun, and a broad mid-elevation solar geometry window.
+Rule summary: halos favor thin icy cirrus, visible sun, and a nearly flat daytime solar geometry.
 
 `parhelia`
 
 ```text
 P = ice_presence * thin_cirrus * plate_alignment
-V = sun_visible * exp(-cloud_optical_thickness)
+V = source_visible * source_gap * brightness_factor
 G = gaussian(solar_elevation; 20.0, 15.0)
 Probability = combine_log(P, V, G)
 ```
 
-Rule summary: unlike v1, parhelia is no longer identical to halo and adds a plate-alignment factor.
+Rule summary: unlike v1, parhelia is no longer identical to halo and adds a plate-alignment factor and a hard 61-degree upper limit.
 
 `cza`
 
 ```text
-P = ice_presence * thin_cirrus
-V = sun_visible * exp(-cloud_optical_thickness)
+P = ice_presence * thin_cirrus * plate_alignment
+V = source_visible * source_gap * brightness_factor
 G = gaussian(solar_elevation; 22.0, 5.0)
 Probability = combine_log(P, V, G)
 ```
@@ -555,8 +556,8 @@ Rule summary: same ice-and-thin-cirrus support as halo, but with a much tighter 
 `circumhorizontal_arc`
 
 ```text
-P = ice_presence * thin_cirrus
-V = sun_visible * exp(-cloud_optical_thickness)
+P = ice_presence * thin_cirrus * plate_alignment
+V = source_visible * source_gap * brightness_factor
 G = sigmoid(solar_elevation; 0.6, 58.0)
   * gaussian(solar_elevation; 66.0, 8.0)
 Probability = combine_log(P, V, G)
@@ -567,7 +568,7 @@ Rule summary: the same thin icy cirrus support is required, and geometry is zero
 `upper_tangent_arc`
 
 ```text
-P = ice_presence * thin_cirrus
+P = ice_presence * thin_cirrus * column_alignment
 V = sun_visible * exp(-cloud_optical_thickness)
 G = gaussian(solar_elevation; 12.0, 7.0)
   * (1 - sigmoid(solar_elevation; 0.35, 32.0))
@@ -579,21 +580,22 @@ Rule summary: upper tangent arcs favor low sun and thin icy cirrus, with explici
 `sun_pillar`
 
 ```text
-P = ice_presence * max(thin_cirrus, humidity_250)
-V = sun_visible * exp(-0.5 * cloud_optical_thickness)
+P = ice_presence * thin_cirrus * plate_alignment
+V = source_visible * source_gap * brightness_factor
 G = gaussian(solar_elevation; 2.0, 4.0)
   * (1 - sigmoid(solar_elevation; 0.4, 14.0))
 Probability = combine_log(P, V, G)
 ```
 
-Rule summary: sun pillars emphasize near-horizon geometry and allow humid upper air to help sustain the physical term.
+Rule summary: sun pillars emphasize near-horizon geometry and require ice-bearing cloud rather than humidity alone.
 
 `crepuscular_rays`
 
 ```text
-P = gaussian(cirrus_coverage; 0.5, 0.3)
-  * gaussian(cloud_variability; 0.5, 0.3)
-V = sun_visible * exp(-0.5 * cloud_optical_thickness)
+P = 4 * total_cloud * (1 - total_cloud)
+  * gaussian(total_cloud; 0.5, 0.3) * gaussian(cloud_variability; 0.5, 0.3)
+  * optional surface-visibility scattering proxy
+V = source_visible * source_gap * source_transmission * brightness_factor
 G = gaussian(solar_elevation; 6.0, 6.0)
 Probability = combine_log(P, V, G)
 ```
@@ -604,8 +606,8 @@ Rule summary: crepuscular rays now use explicit cloud-structure variability inst
 
 ```text
 dry_baseline = sigmoid(0; 5.0, 0.1)
-P = (sigmoid(precipitation; 5.0, 0.1) - dry_baseline) / (1 - dry_baseline)
-V = sun_visible * exp(-cloud_optical_thickness)
+P = (sigmoid(antisolar_rain_rate; 5.0, 0.1) - dry_baseline) / (1 - dry_baseline)
+V = source_visible * source_gap * source_transmission * brightness_factor
 G = gaussian(solar_elevation; 20.0, 15.0)
 Probability = combine_log(P, V, G)
 ```
@@ -619,7 +621,7 @@ visibility_support = gaussian(surface_visibility; 0.8, 0.8)
 # visibility_support = 1 if visibility is unavailable; reported fog is still required.
 P = fog_presence * visibility_support
   * (1 - sigmoid(precipitation; 8.0, 0.6))
-V = sun_visible * exp(-0.25 * cloud_optical_thickness)
+V = source_visible * source_gap * source_transmission * brightness_factor
 G = gaussian(solar_elevation; 15.0, 12.0)
 Probability = combine_log(P, V, G)
 ```
@@ -727,3 +729,28 @@ Run the full suite:
 ```bash
 pytest -q tests
 ```
+
+### Regional feeds and cloud geometry
+
+Set `ATMOSPHERIC_OPTICS_REGIONAL_WEATHER=1` to enable CONUS HRRR rain and cloud cover in forecast mode and MRMS rain in observed mode. Both feeds use `wgrib2`. GFS and METAR provide fallback inputs when the regional feeds have missing coverage or unavailable products.
+
+Observed mode screens GOES retrievals by product quality and uses matching scans for phase, cloud-top height, effective particle size, aerosol optical depth, and cloud optical depth. The GOES layers use 0–10,000, 10,000–18,000, and 18,000+ feet above sea level. At the observer, the model projects the source direction to representative lower layer heights and the retrieved cloud top when terrain height is available. With spatial sampling enabled, future observed slots up to one hour can advect recent GOES cloud layers using GFS winds. Fractional-hour slots recalculate the celestial geometry at the requested time. GFS and HRRR weather retain hourly resolution.
+
+### Outcome journal and threshold migration (December 2026)
+
+Enable the local SQLite journal by setting `ATMOSPHERIC_OPTICS_JOURNAL` to a private writable path. New journal entries store the request and its weather snapshots in compressed form, and the prediction returns a `run_id`.
+
+```bash
+export ATMOSPHERIC_OPTICS_JOURNAL=/path/to/optics-journal.sqlite
+python3 -m prediction.verification "$ATMOSPHERIC_OPTICS_JOURNAL" label RUN_ID halo seen
+python3 -m prediction.verification "$ATMOSPHERIC_OPTICS_JOURNAL" import-labels reviewed-camera-labels.csv
+python3 -m prediction.verification "$ATMOSPHERIC_OPTICS_JOURNAL" replay RUN_ID
+python3 -m prediction.verification "$ATMOSPHERIC_OPTICS_JOURNAL" report --held-out-from 2026-12-01
+python3 -m prediction.verification "$ATMOSPHERIC_OPTICS_JOURNAL" alert-thresholds > thresholds.json
+```
+
+Feedback applies to the current slot. The CSV accepts `run_id,phenomenon,outcome,source` with outcomes `seen`, `looked_not_seen`, and `did_not_look`. The report excludes `did_not_look` from labeled metrics. Pass a chronological split to fit calibration on earlier labels and evaluate it on later ones. Replay accepts runs recorded with archived weather snapshots.
+
+The sibling alert provider accepts `verification_database` to journal runs and `verification_thresholds` to read peak-score cutoff proposals. An explicit target threshold takes precedence. Exported cutoffs describe the observed score distribution. Assess them on a representative labeled season before using them operationally. [December implementation notes](docs/model-improvements-2026-12-10.md)
+
+The threshold pilot provides fixed, hybrid, adaptive, and disabled decision modes with indexed journal history and separate delivery controls. [Threshold policy and usage](docs/threshold-management.md)

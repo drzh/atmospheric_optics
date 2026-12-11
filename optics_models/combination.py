@@ -16,6 +16,7 @@ class ModelComponents:
     physical: float
     visibility: float
     geometry: float
+    geometry_eligible: bool | None = None
 
 
 def combine_log(
@@ -26,6 +27,7 @@ def combine_log(
     epsilon: float = LOG_COMBINE_EPSILON,
     *,
     return_components: bool = False,
+    geometry_eligible: bool | None = None,
 ) -> float | ModelComponents:
     """Combine model components with the weighted log formulation."""
 
@@ -49,5 +51,20 @@ def combine_log(
             physical=clamped_physical,
             visibility=clamped_visibility,
             geometry=clamped_geometry,
+            geometry_eligible=geometry_eligible,
         )
     return probability
+
+
+def elevation_gate(
+    elevation: float, minimum: float, maximum: float = 90.0,
+    *, include_minimum: bool = True, include_maximum: bool = True,
+) -> bool | None:
+    """Explicit geometric opportunity, including an unknown input state."""
+    if not math.isfinite(elevation):
+        return None
+    if (elevation < minimum or elevation > maximum
+        or (not include_minimum and elevation == minimum)
+        or (not include_maximum and elevation == maximum)):
+        return False
+    return True

@@ -85,3 +85,17 @@ def combine_probability(
     visibility_term = clamp(visibility) ** weights.visibility
     geometry_term = clamp(geometry) ** weights.geometry
     return clamp(physical_term * visibility_term * geometry_term)
+
+
+def source_path_visibility(features: Mapping[str, float], *, ice_display: bool = False) -> float:
+    """Observer illumination; ice display optical depth is already in P."""
+    horizon = unit_feature(features, "source_visible", default=unit_feature(features, "sun_visible", default=unit_feature(features, "moon_visible")))
+    gap = unit_feature(features, "source_gap", default=1.0)
+    transmission = 1.0
+    if not ice_display:
+        thickness = unit_feature(features, "cloud_optical_thickness")
+        elevation = numeric_feature(features, "source_elevation", numeric_feature(features, "solar_elevation", 30.0))
+        mu = max(0.05, math.sin(math.radians(max(0.0, min(90.0, elevation)))))
+        fallback = math.exp(5.0 * math.log(max(1e-12, 1.0 - thickness)) / mu)
+        transmission = unit_feature(features, "source_transmission", default=fallback)
+    return horizon * gap * transmission * unit_feature(features, "brightness_factor", default=1.0)

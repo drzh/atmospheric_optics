@@ -6,7 +6,8 @@ import math
 from dataclasses import dataclass, field
 from typing import Mapping
 
-from optics_models.combination import ModelComponents, combine_log
+from optics_models.probability import source_path_visibility
+from optics_models.combination import ModelComponents, combine_log, elevation_gate
 from optics_models.probability import (
     DEFAULT_WEIGHTS,
     ModelWeights,
@@ -36,20 +37,20 @@ def predict_cza(
     """Predict the probability of a circumzenithal arc."""
 
     physical = unit_feature(features, "ice_presence") * unit_feature(features, "thin_cirrus")
-    visibility = unit_feature(features, "sun_visible") * math.exp(
-        -unit_feature(features, "cloud_optical_thickness")
-    )
+    physical *= unit_feature(features, "plate_alignment", default=0.5)
+    visibility = source_path_visibility(features, ice_display=True)
     solar_elevation = numeric_feature(features, "solar_elevation")
+    eligible = elevation_gate(solar_elevation, 0.0, CZA_MAX_ELEVATION, include_maximum=False)
     geometry = gaussian(
         solar_elevation,
         mu=parameters.geometry_mu,
         sigma=parameters.geometry_sigma,
-    ) if 0.0 <= solar_elevation < CZA_MAX_ELEVATION else 0.0
+    ) if eligible else 0.0
 
     return combine_log(
         physical,
         visibility,
         geometry,
         parameters.weights,
-        return_components=return_components,
+        return_components=return_components, geometry_eligible=eligible,
     )
